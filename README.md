@@ -799,6 +799,11 @@ store = SQLStore(
   conflicts with a concurrent one raises `WriteConflictError` and writes nothing
 - A write that began before a concurrent write of the same objects raises it too, even when forcing an overwrite,
   because its entry time is earlier. Entry times come from the writers' clocks, so keep them synchronised
+- A query looks up each object's latest version by its key: in `_latest_versions` as of now, and in the table's
+  primary key as of an earlier time. So a query that matches few objects stays quick as a table grows, if the
+  database has an index for its conditions. `SQLStore` creates no indexes on fields, so add the ones your queries
+  need. In PostgreSQL, an index for a descending `order_by` must be created `DESC NULLS LAST`, as a query puts
+  nulls last
 
 `SQLStore` checks a type's schema on its first write of it, as `FSStore` does (see
 [Schema evolution](#schema-evolution)). Schemas are recorded in a `_schemas` table. If the type's JSON schema is
