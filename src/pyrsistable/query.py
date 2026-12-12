@@ -373,6 +373,7 @@ def build(
     arrow: ArrowConverter,
     effective_time: dt.datetime,
     entry_time: dt.datetime,
+    latest_versions: sa.FromClause | None = None,
 ) -> sa.Select | None:
     """A query of the ids of the objects which statement selects. An object is selected if it is not deleted and
     its latest version, as of the times, meets the conditions, as do those of the objects it references. The ids are
@@ -384,6 +385,10 @@ def build(
         an object embedded in it, with a Member for each DiscriminatedUnion it is within) and the field's type hint:
         null if not persisted
     arrow: converts the values compared with fields, as when written
+    latest_versions: a table of the _object_id of each object and the _entry_time of its latest version, given by a
+        store which keeps one and whose records are indexed by those two columns. The latest version of each object
+        is then looked up, which takes time in proportion to the records the conditions match. Without it, every
+        record is ranked, which takes time in proportion to all of the records
     """
     # Each thing to order by is split into the key (a field, or something computed from fields) and its directions
     keys: list[sa.ColumnElement] = []
@@ -399,7 +404,7 @@ def build(
     built = [
         of_type
         for typ in statement.types
-        if (of_type := _build(typ, statement.conditions, keys, records, field, arrow, effective_time, entry_time))
+        if (of_type := _build(typ, statement.conditions, keys, records, field, arrow, effective_time, entry_time, latest_versions))
     ]  # fmt: skip
     ordered = bool(keys) or statement.skipped or statement.at_most is not None
     if not built:
@@ -457,6 +462,7 @@ def _build(
     arrow: ArrowConverter,
     effective_time: dt.datetime,
     entry_time: dt.datetime,
+    latest_versions: sa.FromClause | None,
 ) -> tuple[sa.Select, list[sa.ColumnElement], list[str | None]] | None:
     """The query build makes, for the objects of one type and in no order. With it come the keys to order by, as
     columns of this type's records, and the Arrow type of each key that is a field. None if no objects of typ are
@@ -465,21 +471,38 @@ def _build(
     def latest(typ: type) -> sa.Subquery | None:
         if (persisted := records(typ)) is None:
             return None
-        c = persisted.c
-        # Unbounded if max, which, naive, is not comparable with the times persisted
-        bounds = [
-            column <= time
-            for column, time in (
-                (c._effective_time, effective_time),
-                (c._entry_time, entry_time),
+
+        def as_of(versions: sa.FromClause) -> list[sa.ColumnElement[bool]]:
+            """The conditions which keep only the versions as of the times. A time of max needs no condition, and
+            being naive could not be compared with the times persisted anyway"""
+            times = (
+                (versions.c._effective_time, effective_time),
+                (versions.c._entry_time, entry_time),
             )
-            if time != dt.datetime.max
-        ]
-        rank = sa.func.row_number().over(
-            partition_by=c._object_id, order_by=c._entry_time.desc()
-        )
-        ranked = sa.select(persisted, rank.label("_rank")).where(*bounds).subquery()
-        return sa.select(ranked).where(ranked.c._rank == 1).subquery()
+            return [column <= time for column, time in times if time != dt.datetime.max]
+
+        c, bounds = persisted.c, as_of(persisted)
+        if latest_versions is None:
+            rank = sa.func.row_number().over(
+                partition_by=c._object_id, order_by=c._entry_time.desc()
+            )
+            ranked = sa.select(persisted, rank.label("_rank")).where(*bounds).subquery()
+            return sa.select(ranked).where(ranked.c._rank == 1).subquery()
+        if not bounds:
+            # As of now: the version which the table of latest versions names
+            named = latest_versions.c
+            is_latest = sa.exists().where(
+                named._object_id == c._object_id, named._entry_time == c._entry_time
+            )
+        else:
+            # As of an earlier time: the version which no other version, as of that time, was written after
+            later = persisted.alias()
+            is_latest = ~sa.exists().where(
+                later.c._object_id == c._object_id,
+                later.c._entry_time > c._entry_time,
+                *as_of(later),
+            )
+        return sa.select(persisted).where(*bounds, is_latest).subquery()
 
     if (root := latest(typ)) is None:
         return None

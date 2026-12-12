@@ -165,7 +165,7 @@ class SQLStore(PersistableStoreBase):
     """
     A table per type, named by its registered name, of its records: a column per ObjectRecord field and per field of
     the type, typed by its arrow type, or JSON if nested, and _nulls, the fields which are None. A _latest_versions
-    table holds each object's latest version, so that concurrent writes conflict
+    table holds each object's latest version, so that concurrent writes conflict, and so that a query can look it up
     """
 
     def __init__(
@@ -420,6 +420,7 @@ class SQLStore(PersistableStoreBase):
                 self.__arrow,
                 effective_time,
                 entry_time,
+                self.__latest,
             )
             return [] if query is None else [*conn.scalars(query)]
 

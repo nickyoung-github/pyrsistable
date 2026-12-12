@@ -24,6 +24,7 @@ from pyrsistable import (
     Reference,
     UnsupportedTypeError,
     query,
+    sql_store,
 )
 from pyrsistable.query import FieldColumn, col, columns, select
 
@@ -343,6 +344,34 @@ def test_as_of(db):
     trades = select(QTrade).where(trade.party.country == "USA")
     assert db.exec(trades, entry_time=before) == [T1]
     assert db.exec(select(QParty), entry_time=T0) == []
+
+
+def test_sql_store_looks_up_latest_versions(db, store_kind, monkeypatch):
+    """An SQLStore finds each object's latest version by its key. Ranking every record of a table instead, as the
+    stores of files do, takes as long as the table is big, however few objects the query selects"""
+    if store_kind not in ("SQLite", "PostgreSQL"):
+        pytest.skip("Of an SQLStore")
+    built = []
+    build = sql_store.build
+
+    def kept(*args):
+        built.append(str(made := build(*args)))
+        return made
+
+    monkeypatch.setattr(sql_store, "build", kept)
+    before = dt.datetime.now(dt.UTC)
+    QParty(name="USCo", country="Canada", parent=BE).write(db)
+    trades = select(QTrade).where(trade.party.country == "USA")
+    assert db.exec(trades) == []
+    assert db.exec(trades, entry_time=before) == [T1]
+    assert db.exec(trades, effective_time=before) == [T1]
+
+    now, *earlier = built
+    assert "_latest_versions" in now
+    assert all(
+        "NOT (EXISTS" in sql and "_latest_versions" not in sql for sql in earlier
+    )
+    assert "row_number" not in "".join(built)
 
 
 def test_deleted(db):
