@@ -129,14 +129,36 @@ class DeltaStore(FSStore):
         )
 
     def _put_events(self, events: Sequence[dict[str, Any]], entry_time: dt.datetime):
-        # A commit to the one table of events, which is made by the first. It is partitioned by the class of subject
-        write_deltalake(
-            self._fs.unstrip_protocol(f"{self._root}/{_EVENTS}"),
-            pa.Table.from_pylist(list(events), _EVENT_SCHEMA),
-            mode="append",
-            partition_by=["timeline_type"],
-            storage_options=self.__storage_options,
-        )
+        """A commit to the one table of events, which is partitioned by the class of object. It is refused if a
+        timeline already has an event of the number of one of these"""
+        uri = self._fs.unstrip_protocol(f"{self._root}/{_EVENTS}")
+        rows = pa.Table.from_pylist(list(events), _EVENT_SCHEMA)
+        for _ in range(_ATTEMPTS):
+            # Checked against the table as it is now or later, then added to it only if it is still as it is now:
+            # so nothing can have been written between the two
+            table = self.__events()
+            self._check_events(events)
+            try:
+                if table is None:
+                    write_deltalake(
+                        uri,
+                        rows,
+                        mode="error",
+                        partition_by=["timeline_type"],
+                        storage_options=self.__storage_options,
+                    )
+                else:
+                    write_deltalake(
+                        table, rows, mode="append", commit_properties=_NO_RETRIES
+                    )
+                return
+            except CommitFailedError:
+                pass
+            except DeltaError:
+                # Made since by another writer, if it now exists
+                if table is not None or not self.__events():
+                    raise
+        raise WriteConflictError(f"Events were written concurrently, {_ATTEMPTS} times")
 
     def _queried(
         self, column: "sa.ColumnElement", path: tuple[str, ...], hint: Any
@@ -169,7 +191,8 @@ class DeltaStore(FSStore):
                         f"{typ.__qualname__} was written concurrently, {_ATTEMPTS} times"
                     )
         if events:
-            self._put_events(events, entry_time)
+            with self.__lock:
+                self._put_events(events, entry_time)
 
     def __append(
         self,
@@ -243,7 +266,7 @@ class DeltaStore(FSStore):
                 table.optimize.compact()
                 table.create_checkpoint()
             if events := self.__events():
-                events.optimize.z_order(["timeline", "number"])
+                events.optimize.z_order(["timeline_name", "number"])
                 events.create_checkpoint()
 
     def vacuum(self, retention_hours: int | None = None):

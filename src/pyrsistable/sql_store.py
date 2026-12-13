@@ -203,7 +203,11 @@ class SQLStore(PersistableStoreBase):
             Column("_schema", _JSON, nullable=False),
         )
         # Every event, of every timeline, as rows: see event. Its key refuses a second event of the same number
-        text = {"timeline": _KEY, "event_id": _KEY, "target": _KEY}
+        text = {
+            **dict.fromkeys(("timeline_name", "event_id", "target"), _KEY),
+            # Shorter, so that the key is within what a database allows of one
+            **dict.fromkeys(("timeline_type", "state_type"), String(_LONGEST_NAME)),
+        }
         kinds = {
             "number": BigInteger(),
             "row": Integer(),
@@ -218,7 +222,14 @@ class SQLStore(PersistableStoreBase):
                 Column(
                     name,
                     text.get(name) or kinds.get(name) or Text(),
-                    primary_key=name in ("timeline", "number", "row"),
+                    primary_key=name
+                    in (
+                        "timeline_type",
+                        "state_type",
+                        "timeline_name",
+                        "number",
+                        "row",
+                    ),
                 )
                 for name in EVENT_COLUMNS
             ),

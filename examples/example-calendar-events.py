@@ -11,11 +11,10 @@ a local store placed in front of it, using a UnionStore. The example shows:
 """  # noqa: N999
 
 import datetime as dt
-from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import TypedDict
 
-from pyrsistable import FSStore, IdField, TypeRegistry, UnionStore
+from pyrsistable import FSStore, TypeRegistry, UnionStore
 from pyrsistable.events import StoredTimeline, Timelined
 
 
@@ -24,9 +23,7 @@ class CalendarState(TypedDict, total=False):
     """Holiday dates and their names"""
 
 
-@dataclass(frozen=True)
-class Calendar(Timelined[CalendarState]):
-    name: IdField[str]
+class Calendar(Timelined[CalendarState]): ...
 
 
 TypeRegistry().register("Calendar", Calendar)
@@ -53,7 +50,7 @@ def main():
         # Our local store in front of the central one. We read and write through this
         union = UnionStore(FSStore(f"file://{local_dir}"), central)
 
-        cal = Calendar(name="ACME Exchange")
+        cal = Calendar("ACME Exchange")
         theirs, ours = cal.timeline(central), cal.timeline(union)
         christmas, boxing, substitute, new_year = (
             dt.date(2022, 12, 25),

@@ -2,7 +2,7 @@ from pydantic_addons import DiscriminatedUnion
 
 from .arrow import ArrowConverter, UnsupportedTypeError
 from .fs_store import FSStore, RecordFormat, persistable_arrow_converter
-from .persistable import Identifiable, IdField, Unique
+from .persistable import Identifiable, IdField, Referent, Unique
 from .persistable_id import PersistableId
 from .persistable_store import (
     IncompatibleSchemaError,
@@ -28,6 +28,7 @@ __all__ = (
     "PersistableStoreBase",
     "RecordFormat",
     "Reference",
+    "Referent",
     "RegistrationError",
     "TypeRegistry",
     "UnionStore",

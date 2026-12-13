@@ -13,7 +13,7 @@ from pydantic_core.core_schema import (
 )
 
 from .arrow import dataclass_fields, pydantic_fields
-from .persistable import Persistable
+from .persistable import _ID_ONLY, Persistable, Referent
 from .persistable_id import PersistableId
 
 # Context keys
@@ -34,6 +34,9 @@ class ReferenceResolver:
     def get(self, object_id: PersistableId) -> Persistable | PersistableId:
         if not self.resolve:
             return object_id
+        if not issubclass(object_id.typ, Persistable):
+            # A Referent which is not stored, and so was not loaded: made from its id
+            return object_id.typ._of_id(object_id)
         try:
             return self.resolved[object_id]
         except KeyError:
@@ -118,15 +121,21 @@ class _Reference:
             )
 
         def serialise(
-            value: Persistable,
+            value: Persistable | Referent,
             serialiser: SerializerFunctionWrapHandler,
             info: SerializationInfo,
         ) -> Any:
             if isinstance(value, PersistableId):
                 return str(value)  # Left unresolved by a ReferenceResolver
 
-            collector: ReferenceCollector | None = (info.context or {}).get(COLLECTOR)
-            if collector is None:
+            context = info.context or {}
+            collector: ReferenceCollector | None = context.get(COLLECTOR)
+            if not isinstance(value, Persistable) and (
+                collector or _ID_ONLY in context
+            ):
+                # Its id, wherever that of a Persistable would be given. It is not collected, so not written
+                return str(value.object_id)
+            if collector is None or not isinstance(value, Persistable):
                 # Serialise by value, via the schema so that any context still applies
                 return serialiser(value)
 
@@ -163,10 +172,11 @@ def shared(hint: Any, within: frozenset[type] = frozenset()) -> str | None:
 
 
 __REFERENCE = _Reference()
-T = TypeVar("T", bound=Persistable)
+T = TypeVar("T", bound=Referent)
 Reference = Annotated[T, SHARED, __REFERENCE]
 """
 The object is persisted of itself, and what holds it persists its id. It is a Shared, of pydantic-addons, which says
 that it is not a copy of what holds it: so that whatever else reads annotations, as dataclass-native does to hold
-objects natively, holds the object which was given
+objects natively, holds the object which was given. A Referent which is not a Persistable is not persisted at all: only
+its id is, by what holds it
 """

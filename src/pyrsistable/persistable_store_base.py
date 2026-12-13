@@ -127,7 +127,9 @@ class PersistableStoreBase(PersistableStore):
         or {} if forcing an overwrite. A store able to should raise WriteConflictError, writing nothing, if any has
         since changed, i.e. been written concurrently
 
-        events: rows for the store's table of events (see event.COLUMNS), to be stored with the records
+        events: rows for the store's table of events (see event.COLUMNS), to be stored with the records. A timeline
+        has one event of each number: a store able to should raise WriteConflictError, writing nothing, if it already
+        has one of a number given, i.e. two writers have added an event at the same time
         """
 
     def _events(
@@ -451,8 +453,7 @@ class PersistableStoreBase(PersistableStore):
         metadata = self.__metadata(effective_time)
         entry_time: dt.datetime = metadata["_entry_time"]
 
-        # An event is stored as rows in the table of events, with the timeline it belongs to, which is an object
-        # like any other
+        # An event is stored as rows in the table of events, and nothing else is stored for it
         objects = list(objects)
         events = [obj for obj in objects if isinstance(obj, Event)]
         stamp = {k: metadata[k] for k in ("_effective_time", "_entry_time", "_host", "_user")}  # fmt: skip
@@ -461,7 +462,10 @@ class PersistableStoreBase(PersistableStore):
         # Serialise the objects and those they reference, collected as each is serialised
         collector = ReferenceCollector()
         for obj in objects:
-            collector.add(obj.timeline if isinstance(obj, Event) else obj)
+            if not isinstance(obj, Persistable):
+                raise TypeError(f"{type(obj).__qualname__} is not a Persistable")
+            if not isinstance(obj, Event):
+                collector.add(obj)
 
         context: dict[str, Any] = {COLLECTOR: collector}
 

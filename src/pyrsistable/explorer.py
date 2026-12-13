@@ -30,16 +30,16 @@ from .events import (
     Event,
     Removed,
     StoredTimeline,
-    Timeline,
     Timelined,
     _active,
     _as_of,
     _folded,
     _id,
+    _named,
     _state,
 )
 from .explorer_model import LATEST, AsOf, Column, Kind, Op, ValueType
-from .persistable import _ID_ONLY, Persistable, _IdFieldIndicator
+from .persistable import _ID_ONLY, Persistable, Referent, _IdFieldIndicator
 from .persistable_id import PersistableId
 from .persistable_store import PersistableStore
 from .query import _held, _hints, _registered, _unwrapped, select
@@ -70,7 +70,7 @@ _COMPARISONS = {
     Op.GREATER_OR_EQUAL: operator.ge,
 }
 # The library's own types. A viewer reaches them through an object's timelines, not as tables of their own
-_INTERNAL = (Event, Timeline)
+_INTERNAL = (Event,)
 
 
 def _value_type(hint: Any) -> ValueType:
@@ -115,7 +115,9 @@ def _columns(typ: type) -> tuple[Column, ...]:
         Column(
             name=name,
             type=_value_type(hint),
-            identifies=_IdFieldIndicator in _unwrapped(hint)[1],
+            # A Timelined object is known by its name, which is its only field
+            identifies=_IdFieldIndicator in _unwrapped(hint)[1]
+            or issubclass(typ, Timelined),
         )
         for name, hint in _hints(typ).items()
     )
@@ -130,7 +132,7 @@ def _times(as_of: AsOf) -> tuple[dt.datetime, dt.datetime]:
     return as_of.effective_time or dt.datetime.max, as_of.entry_time or dt.datetime.max
 
 
-def _json(obj: Persistable) -> _Values:
+def _json(obj: Referent) -> _Values:
     """An object's fields in JSON form. Each object it refers to is given as its object id"""
     return type_adapter(type(obj)).dump_python(
         obj, mode="json", context={_ID_ONLY: obj}
@@ -206,7 +208,7 @@ def _sort_key(sort: explorer_model.Sort, columns: tuple[Column, ...]):
     # What to sort rows by for one Sort
     kind = _kind(columns, sort.path)
 
-    def key(row: tuple[Persistable, _Values]) -> tuple[bool, Any]:
+    def key(row: tuple[Referent, _Values]) -> tuple[bool, Any]:
         value = _comparable(_at(row[1], sort.path), kind)
         return (value is None) != sort.descending, value
 
@@ -220,27 +222,56 @@ class StoreExplorer(explorer_model.Explorer):
         self.store = store
 
     @staticmethod
-    def _type(type_name: str) -> type[Persistable]:
+    def _type(type_name: str) -> type[Persistable] | type[Timelined]:
         try:
             return TypeRegistry().get_type(type_name)
         except UnregisteredTypeError:
             raise LookupError(f"No type is registered as {type_name}") from None
 
-    def _record(self, object_id: str, as_of: AsOf = LATEST) -> Any:
-        # The record of an object: see PersistableStore.read_records
+    def _timelined(
+        self, typ: type[Timelined], names: Sequence[str] | None, as_of: AsOf
+    ) -> dict[str, tuple[Timelined, explorer_model.Version]]:
+        # The objects of a Timelined class which have events as of the times, by object id: all of them, or those
+        # of the names. Such an object is not stored, so its version is when and by whom its last event was written
+        return {
+            str(obj.object_id): (obj, version)
+            for obj, version in (
+                (
+                    type_adapter(typ).validate_python({"name": name}),
+                    explorer_model.Version(
+                        entry_time=entry_time,
+                        effective_time=effective_time,
+                        user=user,
+                        host=host,
+                    ),
+                )
+                for name, (entry_time, effective_time, user, host) in _named(
+                    self.store, typ, names, *_times(as_of)
+                ).items()
+            )
+        }
+
+    def _object(
+        self, object_id: str, as_of: AsOf = LATEST
+    ) -> tuple[Persistable | Timelined, explorer_model.Version]:
+        # An object and its version
         try:
             parsed = PersistableId.parse(object_id)
-            self._type(parsed.registered_name)
+            typ = self._type(parsed.registered_name)
+            if issubclass(typ, Timelined):
+                name = str(typ._of_id(parsed).name)
+                return self._timelined(typ, [name], as_of)[object_id]
         except (LookupError, ValueError):
             raise LookupError(f"There is no object {object_id}") from None
+        # See PersistableStore.read_records
         if (
             record := self.store.read_records([parsed], *_times(as_of)).get(parsed)
         ) is None:
             raise LookupError(f"There is no object {object_id}")
-        return record
+        return record._data, _version(record)
 
     def _worked_out(
-        self, wanted: Sequence[tuple[Persistable, type]], as_of: AsOf
+        self, wanted: Sequence[tuple[Timelined, type]], as_of: AsOf
     ) -> Iterator[JsonValue]:
         # A state of each Timelined object, worked out by the store from its events, for them all together
         timelines = [StoredTimeline(obj, state, self.store).timeline for obj, state in wanted]  # fmt: skip
@@ -258,7 +289,7 @@ class StoreExplorer(explorer_model.Explorer):
                 name=name, states=tuple(s.__name__ for s in _states(t))
             )
             for name, t in types
-            if issubclass(t, Persistable) and not issubclass(t, _INTERNAL)
+            if issubclass(t, Persistable | Timelined) and not issubclass(t, _INTERNAL)
         )
 
     def schema(self, type_name: str) -> explorer_model.TypeSchema:
@@ -291,9 +322,9 @@ class StoreExplorer(explorer_model.Explorer):
         as_of = AsOf(effective_time=query.as_of.effective_time, entry_time=entry_time)
         states = {s.__name__: s for s in _states(typ)}
 
-        def with_states(rows: list[tuple[Persistable, _Values]], names: set[str]):
+        def with_states(rows: list[tuple[Referent, _Values]], names: set[str]):
             lacking = [
-                (obj, values, name)
+                (cast(Timelined, obj), values, name)
                 for obj, values in rows
                 for name in names - values.keys()
             ]
@@ -303,7 +334,15 @@ class StoreExplorer(explorer_model.Explorer):
             for (_, values, name), state in zip(lacking, found, strict=True):
                 values[name] = state
 
-        rows = [(o, _json(o)) for o in self.store.exec(select(typ), *_times(as_of))]
+        versions: dict[str, explorer_model.Version] = {}
+        if issubclass(typ, Timelined):
+            # Not stored: those which have events
+            timelined = self._timelined(typ, None, as_of)
+            found = [obj for obj, _ in timelined.values()]
+            versions = {i: version for i, (_, version) in timelined.items()}
+        else:
+            found = self.store.exec(select(typ), *_times(as_of))
+        rows: list[tuple[Referent, _Values]] = [(o, _json(o)) for o in found]
         # A state is only worked out for every object if the query filters or sorts on it. Otherwise it is worked
         # out just for the objects in the page, below
         with_states(
@@ -334,14 +373,16 @@ class StoreExplorer(explorer_model.Explorer):
 
         page = rows[query.offset : query.offset + query.limit]
         with_states(page, set(states))
-        records = self.store.read_records(
-            [o.object_id for o, _ in page], *_times(as_of)
-        )
+        if not issubclass(typ, Timelined):
+            records = self.store.read_records(
+                [o.object_id for o, _ in page], *_times(as_of)
+            )
+            versions = {str(i): _version(record) for i, record in records.items()}
         return explorer_model.Page(
             rows=tuple(
                 explorer_model.Row(
                     object_id=str(obj.object_id),
-                    version=_version(records[obj.object_id]),
+                    version=versions[str(obj.object_id)],
                     values=values,
                 )
                 for obj, values in page
@@ -351,18 +392,19 @@ class StoreExplorer(explorer_model.Explorer):
         )
 
     def read(self, object_id: str, as_of: AsOf = LATEST) -> explorer_model.StoredObject:
-        record = self._record(object_id, as_of)
-        obj: Persistable = record._data
+        obj, version = self._object(object_id, as_of)
         states = _states(type(obj))
         return explorer_model.StoredObject(
             object_id=object_id,
-            version=_version(record),
+            version=version,
             values={
                 **_json(obj),
                 **dict(
                     zip(
                         (s.__name__ for s in states),
-                        self._worked_out([(obj, s) for s in states], as_of),
+                        self._worked_out(
+                            [(cast(Timelined, obj), s) for s in states], as_of
+                        ),
                         strict=True,
                     )
                 ),
@@ -372,7 +414,15 @@ class StoreExplorer(explorer_model.Explorer):
         )
 
     def history(self, object_id: str) -> tuple[explorer_model.Change, ...]:
-        parsed = self._record(object_id)._data.object_id
+        obj, version = self._object(object_id)
+        if isinstance(obj, Timelined):
+            # Not stored, so it has no versions of its own: what has changed is in its timelines
+            return (
+                explorer_model.Change(
+                    object_id=object_id, version=version, values=_json(obj)
+                ),
+            )
+        parsed = obj.object_id
         records = self.store.read_versions([parsed])[parsed]
         versions = [(r, _json(r._data)) for r in records]
         return tuple(
@@ -392,9 +442,9 @@ class StoreExplorer(explorer_model.Explorer):
     def timeline(
         self, object_id: str, of: str, as_of: AsOf = LATEST
     ) -> explorer_model.Timeline:
-        subject: Persistable = self._record(object_id)._data
+        subject = self._object(object_id)[0]
         state = next((s for s in _states(type(subject)) if s.__name__ == of), None)
-        if state is None:
+        if state is None or not isinstance(subject, Timelined):
             raise LookupError(f"{object_id} has no {of}")
         # Read once, for both the events as of the times and those of them which count
         layers = StoredTimeline(subject, state, self.store)._read()

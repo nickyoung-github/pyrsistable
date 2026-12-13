@@ -141,6 +141,12 @@ class _Fields:
         return ".".join((names, *self.__path))
 
     def __getattr__(self, name: str) -> Any:
+        if self.__reference and not all(
+            issubclass(t, Persistable) for t in self.__types
+        ):
+            raise TypeError(
+                f"{self!r} is not stored, so has no fields to query: compare it with an object"
+            )
         # Of those of its types which have the field
         held = [
             _held(h) for t in self.__types if (h := _hints(t).get(name)) is not None
@@ -313,10 +319,11 @@ def _referred(name: str, types: tuple[type, ...], value: Any) -> str:
     """The id of the object which the reference field name, to types, is compared with. It may be given as the object,
     its id or its id's text. Raises TypeError if it is none of those, or of a type the field does not refer to"""
     try:
-        if isinstance(value, Persistable):
-            object_id = value.object_id
+        if isinstance(value, str):
+            object_id = PersistableId.parse(value)
         else:
-            object_id = PersistableId.parse(value) if isinstance(value, str) else value
+            # An id, or what has one: a Persistable or another Referent
+            object_id = value if isinstance(value, PersistableId) else value.object_id
         typ = object_id.typ
     except (AttributeError, UnregisteredTypeError):
         raise TypeError(
