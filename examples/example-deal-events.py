@@ -139,7 +139,6 @@ def main():
         expected.create(
             {"positions": {"RATES": 11e6, "CREDIT": 4e6}},
             restate=True,
-            provisional=True,
             effective_time=on(20, 3),
         )
         show(
@@ -154,7 +153,7 @@ def main():
             effective_time=on(21, 3),
         )
         show(
-            "21 March: the desk books 12MM. Ours was provisional, so it gives way",
+            "21 March: the desk books 12MM. Theirs is the later event, so it wins",
             deal,
             ours,
         )

@@ -5,7 +5,7 @@ fold."""
 
 import datetime as dt
 import json
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, make_dataclass, replace
 from functools import cache, partial, reduce
 from itertools import batched, chain, groupby
@@ -105,6 +105,18 @@ def _without_empty_dicts(state: Json) -> Json:
     return {key: value for key, value in kept.items() if value != {}}
 
 
+# Where an event not yet written goes among those written: last
+_UNWRITTEN = dt.datetime.max.replace(tzinfo=dt.UTC)
+
+
+def _in_order(layers: list[list[Event]]) -> list[Event]:
+    """The events of every store, in the order they are applied: that of their entry times (see Event), then of
+    their stores, the store furthest back first, then of their numbers"""
+    placed = [(at, e) for at, layer in enumerate(layers) for e in layer]
+    placed.sort(key=lambda p: (p[1].object_entry_time or _UNWRITTEN, p[0], p[1].number))
+    return [e for _, e in placed]
+
+
 def _deleted(layers: list[list[Event]]) -> set[str]:
     """The object_ids of the events that have been deleted.
 
@@ -112,7 +124,7 @@ def _deleted(layers: list[list[Event]]) -> set[str]:
     reach one we already know whether it has itself been deleted, in which case it deletes nothing.
     """
     deleted: set[str] = set()
-    for event in sorted(chain.from_iterable(layers), key=lambda e: -e.number):
+    for event in reversed(_in_order(layers)):
         if isinstance(event, Deleted) and _id(event) not in deleted:
             deleted.add(event.deletes)
     return deleted
@@ -138,43 +150,18 @@ def _as_of(
     ]
 
 
-def _unseen(event: Event, behind: list[list[Event]]) -> Iterator[Event]:
-    """The events in the stores behind that the writer of `event` had not seen: those after the last one it saw"""
-    for layer in behind:
-        last = max((e.number for e in layer if _id(e) in event.seen), default=0)
-        yield from (e for e in layer if e.number > last)
-
-
-def _active(
-    layers: list[list[Event]], known: list[list[Event]] | None = None
-) -> list[Event]:
+def _active(layers: list[list[Event]]) -> list[Event]:
     """The events that count towards the state, in the order they are applied.
 
-    `layers` holds the events of each store, back store first. Each store's events are applied after those of the
-    stores behind it, so ours win. Left out are deleted events, the Deleted events themselves, and provisional
-    events that have given way (see Event.provisional).
-
-    known: every event of each store, if `layers` holds only those as of a time. We need them all to work out what
-    the writer of a provisional event had seen, because the last event it saw may not be among those in `layers`.
+    `layers` holds the events of each store, back store first. Left out are deleted events and the Deleted events
+    themselves.
     """
-    known = layers if known is None else known
     deleted = _deleted(layers)
-    active: list[Event] = []
-    for i, layer in enumerate(layers):
-        behind = set(map(_id, active))
-        active += (
-            e
-            for e in layer
-            if _id(e) not in deleted
-            and not isinstance(e, Deleted)
-            and not (
-                e.provisional
-                and any(
-                    _id(o) in behind and e.overlaps(o) for o in _unseen(e, known[:i])
-                )
-            )
-        )
-    return active
+    return [
+        e
+        for e in _in_order(layers)
+        if _id(e) not in deleted and not isinstance(e, Deleted)
+    ]
 
 
 def _layers(store: PersistableStore) -> Iterator[PersistableStoreBase]:
@@ -230,10 +217,11 @@ def _folded(
 ) -> dict[Timeline, tuple[Json, bool]]:
     """The state of each of the timelines as of the times, and whether it is cancelled.
 
-    Each store of a union works out the state its own events make, and those are put together here. Only three kinds
-    of event are read into Python: those that delete another or cancel their timeline (which decide what counts),
-    those with a step of their own (see Event.apply), and all of a timeline that has a provisional event, which is
-    then worked out here as it always was.
+    A store works out the state its own events make. In a union, each store leaves out the rows of its events which
+    cannot count, and the rest are folded together (see fold). Only two kinds of event are read into Python: those
+    that delete another or cancel their timeline (which decide what counts), and those with a step of their own (see
+    Event.apply). In a union, a timeline with a step of its own is read whole and its state worked out here, as the
+    step needs the state just before it, which may take the events of any store.
     """
     layers = list(reversed(list(_layers(store))))
     times = effective_time, entry_time
@@ -257,50 +245,62 @@ def _folded(
                 replayed[timeline] = {_id(e): e for e in chain.from_iterable(read)}
             return replayed[timeline][event_id].apply(state)
 
-        heads = [
-            head
-            for layer in layers
-            for head in layer._events(
-                lambda table, some=some: fold.heads(table, some, *times), timeline_type
-            )
-        ]
-        provisional = {name for name, *_, given in heads if given}
-        if provisional:
+        # Each as its store's place in the union, then as fold.heads has it
+        heads = sorted(
+            (
+                (at, *head)
+                for at, layer in enumerate(layers)
+                for head in layer._events(
+                    lambda table, some=some: fold.heads(table, some, *times),
+                    timeline_type,
+                )
+            ),
+            # In the order applied, as _in_order has it
+            key=lambda head: (head[4], head[0], head[3]),
+        )
+        whole = (
+            {name for _, name, *_, action, _ in heads if action == "replay"}
+            if len(layers) > 1
+            else set()
+        )
+        if whole:
             for timeline, known in _read(
-                store,
-                [Timeline(timeline_type, name, state_type) for name in provisional],
+                store, [Timeline(timeline_type, name, state_type) for name in whole]
             ).items():
-                active = _active(_as_of(known, *times), known)
+                active = _active(_as_of(known, *times))
                 cancelled = any(isinstance(e, Cancelled) for e in active)
                 found[timeline] = _state(active), cancelled
 
         # As _deleted has it, of the events which delete another alone
         withdrawn: set[str] = set()
-        for _, event_id, _, action, target, _ in sorted(
-            heads, key=lambda head: -head[2]
-        ):
+        for _, _, event_id, _, _, action, target in reversed(heads):
             if action == "withdraw" and event_id not in withdrawn:
                 withdrawn.add(target)
         cancelled_ = {
             name
-            for name, event_id, _, action, *_ in heads
+            for _, name, event_id, _, _, action, _ in heads
             if action == "cancel" and event_id not in withdrawn
         }
-        if plain := [name for name in names if name not in provisional]:
+        if plain := [name for name in names if name not in whole]:
             gone = sorted(withdrawn)
             rest: fold.Timelines = (timeline_type, state_type, plain)
-            states = fold.states(
-                [
-                    layer._events(
-                        lambda table, rest=rest, gone=gone: fold.fold(
-                            table, rest, gone, *times
-                        ),
-                        timeline_type,
-                    )
-                    for layer in layers
-                ],
-                replay,
+
+            def run(
+                query: Callable[..., Any],
+                layer: PersistableStoreBase,
+                rest: fold.Timelines = rest,
+                gone: list[str] = gone,
+            ) -> list:
+                return layer._events(
+                    lambda table: query(table, rest, gone, *times), rest[0]
+                )
+
+            steps = (
+                [run(fold.fold, layers[0])]
+                if len(layers) == 1
+                else [fold.merged([run(fold.reduced, layer) for layer in layers], rest)]
             )
+            states = fold.states(steps, replay)
             for name in plain:
                 found[Timeline(timeline_type, name, state_type)] = (
                     states.get(name, {}),
@@ -387,7 +387,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         effective_time: dt.datetime = dt.datetime.max,
         entry_time: dt.datetime = dt.datetime.max,
     ) -> list[Event]:
-        """Every event, including deleted ones: the back store's first, each store's in the order written.
+        """Every event, including deleted ones, of every store of a union, in the order they are applied (see Event).
 
         The two times read the timeline as of the past, and mean the same as when reading any object from a store.
         The other read methods take them too.
@@ -395,9 +395,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         effective_time: leave out events that take effect after this time.
         entry_time: leave out events written after this time, to see the timeline as we knew it then.
         """
-        return list(
-            chain.from_iterable(_as_of(self._read(), effective_time, entry_time))
-        )
+        return _in_order(_as_of(self._read(), effective_time, entry_time))
 
     def active(
         self,
@@ -405,8 +403,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         entry_time: dt.datetime = dt.datetime.max,
     ) -> list[Event]:
         """The events that count towards the state, in the order they are applied"""
-        known = self._read()
-        return _active(_as_of(known, effective_time, entry_time), known)
+        return _active(_as_of(self._read(), effective_time, entry_time))
 
     def state(
         self,
@@ -435,18 +432,16 @@ class StoredTimeline[T: Mapping[str, Any]]:
         state: T,
         *,
         restate: bool = False,
-        provisional: bool = False,
         effective_time: dt.datetime = dt.datetime.max,
     ) -> Created:
         """Sets the whole state.
 
         restate: pass True to replace the state of a timeline that already exists. Without it that is an error.
-        provisional: see Event.provisional.
         effective_time: when the event takes effect, if not now. Reading the timeline as of an earlier effective time
         leaves the event out. It does not change the order events are applied in, which is always the order they
         were written in. The other methods that write an event take it too.
         """
-        created = Created(state=dict(state), provisional=provisional)
+        created = Created(state=dict(state))
         return self._write(created, effective_time, restate)
 
     def amend(
@@ -454,29 +449,25 @@ class StoredTimeline[T: Mapping[str, Any]]:
         state: T,
         *,
         overlay: bool = True,
-        provisional: bool = False,
         effective_time: dt.datetime = dt.datetime.max,
     ) -> Amended:
         """Changes part of the state. `state` holds only the keys being changed.
 
         overlay: see Amended.overlay.
         """
-        amended = Amended(state=dict(state), overlay=overlay, provisional=provisional)
+        amended = Amended(state=dict(state), overlay=overlay)
         return self._write(amended, effective_time)
 
     def remove(
         self,
         *paths: tuple[Any, ...],
-        provisional: bool = False,
         effective_time: dt.datetime = dt.datetime.max,
     ) -> Removed:
         """Removes values from the state. Each path is the keys leading to one value, e.g.
         ("holidays", date(2022, 9, 19))"""
         if not (paths and all(paths)):
             raise ValueError("Nothing to remove")
-        removed = Removed(
-            paths=tuple(tuple(map(_text, p)) for p in paths), provisional=provisional
-        )
+        removed = Removed(paths=tuple(tuple(map(_text, p)) for p in paths))
         return self._write(removed, effective_time)
 
     def delete(
@@ -541,8 +532,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
         placed: dict[str, Any] = {
             "timeline": self.timeline,
-            "number": max((e.number for e in known), default=0) + 1,
-            "seen": tuple(_id(layer[-1]) for layer in layers[:-1] if layer),
+            "number": max((e.number for e in layers[-1]), default=0) + 1,
         }
         if (state := getattr(event, "state", None)) is not None:
             # Checked, and put in JSON form, in which events hold it
@@ -556,8 +546,14 @@ class StoredTimeline[T: Mapping[str, Any]]:
             _state(_active([*layers[:-1], [*layers[-1], event]]))
         )
 
+        # Applied after every event read, as its entry time is to be later than theirs
+        object.__setattr__(
+            event,
+            "_after",
+            max(filter(None, (e.object_entry_time for e in known)), default=None),
+        )
         # A store refuses a second event of a number in a timeline, which is what stops two writers adding events
-        # at the same time: the second raises a WriteConflictError
+        # to it at the same time: the second raises a WriteConflictError
         self.store.write([event], effective_time)
         return event
 

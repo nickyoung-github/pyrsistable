@@ -14,7 +14,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from decimal import Decimal, InvalidOperation
 from enum import Enum
-from itertools import chain
 from types import NoneType, UnionType
 from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 from uuid import UUID
@@ -35,6 +34,7 @@ from .events import (
     _as_of,
     _folded,
     _id,
+    _in_order,
     _named,
     _state,
 )
@@ -449,7 +449,7 @@ class StoreExplorer(explorer_model.Explorer):
         # Read once, for both the events as of the times and those of them which count
         layers = StoredTimeline(subject, state, self.store)._read()
         as_of_times = _as_of(layers, *_times(as_of))
-        events, active = list(chain.from_iterable(as_of_times)), _active(as_of_times, layers)  # fmt: skip
+        events, active = _in_order(as_of_times), _active(as_of_times)
         counted = set(map(_id, active))
         return explorer_model.Timeline(
             object_id=object_id,
@@ -467,7 +467,6 @@ class StoreExplorer(explorer_model.Explorer):
                         user=e._written_by[0],
                         host=e._written_by[1],
                     ),
-                    provisional=e.provisional,
                     active=_id(e) in counted,
                     state=e.state if isinstance(e, Created | Amended) else None,
                     paths=e.paths if isinstance(e, Removed) else (),

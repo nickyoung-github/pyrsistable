@@ -104,7 +104,6 @@ function TimelinePanel({ objectId, schema, asOf, onOpen, of }: PanelProps & { of
               <td>{event.number}</td>
               <td>
                 {event.kind}
-                {event.provisional && <span className="badge">provisional</span>}
                 {!event.active && <span className="badge">not counted</span>}
               </td>
               <td>{formatTime(event.version.effective_time)}</td>

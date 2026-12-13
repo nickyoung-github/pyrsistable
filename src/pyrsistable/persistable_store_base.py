@@ -379,10 +379,18 @@ class PersistableStoreBase(PersistableStore):
         return current, loses
 
     @staticmethod
-    def __metadata(effective_time: dt.datetime) -> dict[str, Any]:
-        """The ObjectRecord fields, other than _object_id and _active, of the records of a write"""
+    def __metadata(
+        effective_time: dt.datetime, after: Iterable[dt.datetime | None] = ()
+    ) -> dict[str, Any]:
+        """The ObjectRecord fields, other than _object_id and _active, of the records of a write.
+
+        after: entry times which the write's must be later than, even if the clock says otherwise
+        """
         _aware(effective_time=effective_time)
-        entry_time = dt.datetime.now(dt.UTC)
+        entry_time = max(
+            [dt.datetime.now(dt.UTC)]
+            + [time + dt.timedelta(microseconds=1) for time in after if time]
+        )
         return {
             "_effective_time": effective_time
             if effective_time != dt.datetime.max
@@ -450,12 +458,11 @@ class PersistableStoreBase(PersistableStore):
         effective_time: dt.datetime = dt.datetime.max,
         force_overwrite: bool = False,
     ):
-        metadata = self.__metadata(effective_time)
-        entry_time: dt.datetime = metadata["_entry_time"]
-
         # An event is stored as rows in the table of events, and nothing else is stored for it
         objects = list(objects)
         events = [obj for obj in objects if isinstance(obj, Event)]
+        metadata = self.__metadata(effective_time, (e._after for e in events))
+        entry_time: dt.datetime = metadata["_entry_time"]
         stamp = {k: metadata[k] for k in ("_effective_time", "_entry_time", "_host", "_user")}  # fmt: skip
         rows = [{**row, **stamp} for event in events for row in event._rows()]
 

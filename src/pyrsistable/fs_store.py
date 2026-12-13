@@ -128,7 +128,6 @@ _EVENTS = "_events"
 _EVENT_TYPES = {
     "number": pa.int64(),
     "row": pa.int32(),
-    "provisional": pa.bool_(),
     "_effective_time": pa.timestamp("us", "UTC"),
     "_entry_time": pa.timestamp("us", "UTC"),
 }

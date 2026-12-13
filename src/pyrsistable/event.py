@@ -10,6 +10,7 @@ of its object: they are known only by their events. A store may keep the events 
 those of one class does not touch the rest.
 """
 
+import datetime as dt
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -43,7 +44,6 @@ COLUMNS = (
     "parent",
     "value",
     "target",
-    "provisional",
     "fields",
     "_effective_time",
     "_entry_time",
@@ -144,22 +144,19 @@ class Event(Persistable):
 
     An event holds no time of its own. Like any stored object it has an effective time and an entry time, which you
     can read from its object_effective_time and object_entry_time.
+
+    The events of a timeline are applied in the order of their entry times, whichever store of a union holds them,
+    so the latest event wins. An event is always given an entry time later than those of every event its writer
+    could see, even if the writer's clock is behind, so it is never applied before an event it was written after.
+    Only events whose writers knew nothing of each other are put in order by their writers' clocks alone.
     """
 
     timeline: Timeline = _NO_TIMELINE
     number: int = 0
-    """Its position in the timeline: one more than the highest number the writer could see, in any store of the
-    union.
+    """Its position among the events of its timeline in the store it is written to: one more than the highest there.
 
     You give neither this nor the timeline when you make an event of your own. Both are worked out when the event
     is written, and until then the number is 0."""
-    provisional: bool = False
-    """Only matters in a UnionStore. Normally our event wins over events in the stores behind ours. A provisional
-    event instead gives way: it is ignored once a store behind gets an event that we had not seen and that changes
-    any of the same values."""
-    seen: tuple[str, ...] = ()
-    """Only set in a UnionStore: for each store behind ours, the object_id of the last event the writer saw there.
-    This is how we tell which of their events were written without our writer knowing about them."""
 
     # The fields which are not stored with the event's first row, as its other rows say what they hold
     _IN_ROWS: ClassVar[tuple[str, ...]] = ()
@@ -167,6 +164,9 @@ class Event(Persistable):
     _ACTION: ClassVar[str] = "event"
     # The user and the host which wrote it, of an event read from a store
     _written_by: ClassVar[tuple[str, str]] = ("", "")
+    # Of an event about to be written: the latest entry time of the events its writer could see. The store gives it
+    # a later one
+    _after: ClassVar[dt.datetime | None] = None
 
     def __init_subclass__(cls, **kwargs: Any):
         super().__init_subclass__(**kwargs)
@@ -198,23 +198,6 @@ class Event(Persistable):
         """
         return state
 
-    def affects(self) -> Iterable[Path]:
-        """The paths of the values this event sets or removes. The empty path means the whole state."""
-        return (path for _, path, _ in self.effects())
-
-    def overlaps(self, other: "Event") -> bool:
-        """Whether the two events touch any of the same values.
-
-        They do if a path of one equals, or leads into, a path of the other: ("holidays",) overlaps
-        ("holidays", "2022-09-19").
-        """
-        return any(
-            p[:n] == q[:n]
-            for p in self.affects()
-            for q in other.affects()
-            for n in (min(len(p), len(q)),)
-        )
-
     def _target(self) -> str | None:
         """The object_id of the event this one withdraws, if it does"""
         return None
@@ -238,7 +221,6 @@ class Event(Persistable):
             "state_type": self.timeline.state,
             "number": self.number,
             "kind": TypeRegistry[Persistable]().registered_name(type(self)),
-            "provisional": self.provisional,
         }
         rows = [
             {
