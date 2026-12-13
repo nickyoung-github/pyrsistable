@@ -1,5 +1,10 @@
 """Working out states from a store's table of events (see event): the statements which read it, and how what they
-find in each store of a union is put together."""
+find in each store of a union is put together.
+
+In a union, the events of every store are applied in one order, that of their entry times (see Event). So one store
+cannot work out a state alone, as another's events may come between its own. Instead each store leaves out the rows
+which cannot count whatever comes between them (see reduced), and the rows left of every store are folded together
+by duckdb, in memory (see merged)."""
 
 import datetime as dt
 import json
@@ -7,11 +12,14 @@ from collections.abc import Callable, Sequence
 from functools import reduce
 from typing import Any
 
+import duckdb
+import pyarrow as pa
 import sqlalchemy as sa
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.expression import ColumnElement, FunctionElement
 
 from .event import Json, _with, _without, key_path
+from .query import duckdb_sql
 
 # The timelines a statement reads: those of one class of object and one state, by the names of their objects. They
 # are given as their timeline_type, their state_type and the names
@@ -50,9 +58,8 @@ def _as_of(
 ) -> list[ColumnElement[bool]]:
     """The rows as of the times. A time of max is no limit, and being naive could not be compared with the times
     stored anyway"""
-    c = table.c
-    times = ((c._effective_time, effective_time), (c._entry_time, entry_time))
-    return [column <= time for column, time in times if time != dt.datetime.max]
+    times = (("_effective_time", effective_time), ("_entry_time", entry_time))
+    return [table.c[name] <= time for name, time in times if time != dt.datetime.max]
 
 
 def _where(
@@ -126,17 +133,134 @@ def latest(
 
 
 def heads(table: sa.FromClause, timelines: Timelines, *times: dt.datetime) -> sa.Select:
-    """The events which decide which others count, as of the times: those which withdraw another or cancel their
-    timeline, and those which are provisional. Each as its timeline's name, object_id, number, action, the event it
-    withdraws and whether it is provisional"""
+    """The events which decide which others count, as of the times, and those with a step of their own: those which
+    withdraw another, cancel their timeline or need Python. Each as its timeline's name, object_id, number, entry
+    time, action and the event it withdraws"""
     c = table.c
     return sa.select(
-        c.timeline_name, c.event_id, c.number, c.action, c.target, c.provisional
+        c.timeline_name, c.event_id, c.number, c._entry_time, c.action, c.target
     ).where(
         *_where(table, timelines, *times),
         c.row == 0,
-        sa.or_(c.action.in_(("withdraw", "cancel")), c.provisional),
+        c.action.in_(("withdraw", "cancel", "replay")),
     )
+
+
+def reduced(
+    table: sa.FromClause,
+    timelines: Timelines,
+    withdrawn: Sequence[str],
+    *times: dt.datetime,
+) -> sa.Select:
+    """The rows of the timelines in one store which may still count, as of the times, whatever the events of other
+    stores of a union which come between them. Each as its timeline's name, object_id, number, entry time, action,
+    path, parent and value.
+
+    withdrawn: the object_ids of the events which do not count
+
+    A row cannot count once a later event of the same store sets a value at or above its path, as that replaces
+    whatever was there. Nor once a later event removes a value at or above it, unless the row sets a value beneath
+    the top of the state: setting it also made the dicts which hold it, and a removal leaves the dicts above what it
+    removes. The timelines must have no events which need Python, as those need every row before them.
+    """
+    c = table.c
+    rows = (
+        sa.select(table)
+        .where(
+            *_where(table, timelines, *times),
+            c.action.in_(("set", "remove")),
+            *((c.event_id.not_in(withdrawn),) if withdrawn else ()),
+        )
+        .cte("rows")
+    )
+    r, later = rows.c, rows.alias("later").c
+    replaced = sa.exists().where(
+        later.timeline_name == r.timeline_name,
+        later.number > r.number,
+        _beneath(r.path, later.path),
+        sa.or_(
+            later.action == "set",
+            r.action == "remove",
+            # A removal of the whole state or of a value at its top, above which there are no dicts but the state
+            sa.func.coalesce(later.parent, "") == "",
+        ),
+    )
+    return sa.select(
+        r.timeline_name,
+        r.event_id,
+        r.number,
+        r._entry_time,
+        r.action,
+        r.path,
+        r.parent,
+        r.value,
+    ).where(~replaced)
+
+
+# The rows which merged folds, as reduced finds them with each store's place in the union and its timelines' class
+# and state added
+_MERGED = pa.schema(
+    [
+        ("timeline_type", pa.string()),
+        ("state_type", pa.string()),
+        ("timeline_name", pa.string()),
+        ("event_id", pa.string()),
+        ("number", pa.int64()),
+        ("action", pa.string()),
+        ("path", pa.string()),
+        ("parent", pa.string()),
+        ("value", pa.string()),
+    ]
+)
+
+
+def merged(found: Sequence[Sequence[tuple]], timelines: Timelines) -> list[Step]:
+    """The state of each timeline in a union, as steps to make it by (see Step and states), from the rows which
+    reduced found in each store of it, the store furthest back first.
+
+    The events of every store are put in one order: that of their entry times, then of their stores, the store
+    furthest back first, then of their numbers. Each row is then numbered by its event's place in that order, and
+    the rows of every store are folded together as one store's would be.
+    """
+    timeline_type, state_type, _ = timelines
+    rows = [(at, *row) for at, of_store in enumerate(found) for row in of_store]
+    if not rows:
+        return []
+    # name, event_id, number, entry time, action, path, parent, value
+    places = {
+        key: place
+        for place, key in enumerate(
+            sorted({(row[4], row[0], row[3], row[1]) for row in rows}), start=1
+        )
+    }
+    table = pa.Table.from_pylist(
+        [
+            {
+                "timeline_type": timeline_type,
+                "state_type": state_type,
+                "timeline_name": name,
+                "event_id": event_id,
+                "number": places[entry_time, at, number, name],
+                "action": action,
+                "path": path,
+                "parent": parent,
+                "value": value,
+            }
+            for at, name, event_id, number, entry_time, action, path, parent, value in rows
+        ],
+        _MERGED,
+    )
+    held = sa.table(
+        "merged",
+        *(
+            sa.column(f.name, sa.BigInteger() if f.name == "number" else sa.Text())
+            for f in _MERGED
+        ),
+    )
+    sql, params = duckdb_sql(fold(held, timelines, ()))
+    with duckdb.connect() as conn:
+        conn.register("merged", table)
+        return [tuple(row) for row in conn.sql(sql, params=params).fetchall()]
 
 
 def fold(

@@ -310,11 +310,6 @@ export interface components {
             kind: components["schemas"]["EventKind"];
             version: components["schemas"]["Version"];
             /**
-             * Provisional
-             * @default false
-             */
-            provisional: boolean;
-            /**
              * Active
              * @default true
              */

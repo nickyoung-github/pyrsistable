@@ -112,8 +112,8 @@ export class FakeExplorer implements Explorer {
       state,
       cancelled: false,
       events: [
-        { object_id: "EventCreated/1", number: 1, kind: "created", version: VERSION, provisional: false, active: true, state, paths: [], deletes: null },
-        { object_id: "EventRemoved/2", number: 2, kind: "removed", version: VERSION, provisional: true, active: false, state: null, paths: [["holidays", "2022-12-25"]], deletes: null },
+        { object_id: "EventCreated/1", number: 1, kind: "created", version: VERSION, active: true, state, paths: [], deletes: null },
+        { object_id: "EventRemoved/2", number: 2, kind: "removed", version: VERSION, active: false, state: null, paths: [["holidays", "2022-12-25"]], deletes: null },
       ],
     };
   }

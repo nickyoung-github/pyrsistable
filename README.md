@@ -559,13 +559,12 @@ theirs.create({"holidays": {boxing: "Boxing Day"}})
 
 # We expect a holiday that the central store does not have yet, so we add it to our own store
 ours = xlon.timeline(UnionStore(local, central))
-expected = ours.amend({"holidays": {funeral: "State funeral"}})
+ours.amend({"holidays": {funeral: "State funeral"}})
 ours.state()  # {"holidays": {boxing: "Boxing Day", funeral: "State funeral"}}
 theirs.state()  # {"holidays": {boxing: "Boxing Day"}}: the central store knows nothing of ours
 
-# The central store then adds the holiday itself. Ours still wins, until we delete it
+# The central store then adds the holiday itself. Theirs is the later event, so it wins
 theirs.amend({"holidays": {funeral: "Bank Holiday for the State Funeral"}})
-ours.delete(expected)
 ours.state()["holidays"][funeral]  # "Bank Holiday for the State Funeral"
 ```
 
@@ -613,11 +612,17 @@ deal.timeline[PositionState](
 ```
 
 #### In a `UnionStore`
-New events are written to the front store, and the events of every store are read. Each store's events are applied
-after those of the stores behind it, so our changes win over theirs, even over changes they make later.
+New events are written to the front store, and the events of every store are read. They make one timeline: the
+events of every store are applied in the order they were written, by their entry times, so the latest event wins,
+whichever store it is in. A change made later in a store behind ours wins over an earlier one of ours.
 
-Pass `provisional=True` to an action for the opposite: the event is ignored once a store behind gets an event that
-we had not seen and that changes any of the same values.
+The writers of different stores have different clocks, so an event is given an entry time later than those of every
+event its writer could see, even if the writer's clock is behind. An event is then never applied before an event it
+was written after. Only events whose writers knew nothing of each other are put in order by their clocks alone, and
+two with the same entry time go in the order of their stores, the store furthest back first.
+
+An event's number is its place among the events of its timeline in its own store, so events of different stores may
+have the same number.
 
 #### Events of your own
 An event is a class, and you can write your own: a subclass of `Event`, or of one of the library's events. Register
@@ -673,9 +678,12 @@ Each row names the timeline its event belongs to, by three things: the registere
 the events of each class apart, e.g. in `_events/timeline_type=Calendar`, and read only the class asked for.
 
 The store works out a state from those rows, by keeping the last row of each value. So `state()` reads the state,
-not the events. In a `UnionStore`, each store works out the state its own events make, and those are put together.
-Only these events are read and applied in Python: those that delete another or cancel their timeline, those with an
-`apply` of their own, and every event of a timeline that has a provisional event.
+not the events. In a `UnionStore`, another store's events may come between those of one store, so no store can work
+out the state alone. Instead each store leaves out the rows that cannot count whatever comes between them, e.g. a
+value set and then set again, and the rows left of every store are put in order and worked out together by
+`duckdb`, in memory. Only these events are read and applied in Python: those that delete another or cancel their
+timeline, and those with an `apply` of their own. In a `UnionStore`, every event of a timeline that has one with an
+`apply` of its own is read, as its step needs the state just before it.
 
 Each event holds those three as its `timeline`. A `Created` or `Amended` holds the state it gave, or the part of
 one, as its `state`, in JSON form.

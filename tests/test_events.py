@@ -4,10 +4,13 @@ queries."""
 import datetime as dt
 import random
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import SimpleNamespace
 from typing import Any, TypedDict, assert_type, cast
 from uuid import UUID, uuid4
 
+import duckdb
+import pyarrow as pa
 import pytest
 import sqlalchemy as sa
 from conftest import POSTGRES_URL
@@ -26,8 +29,11 @@ from pyrsistable import (
     Referent,
     UnionStore,
     WriteConflictError,
+    fold,
+    persistable_store_base,
 )
 from pyrsistable.delta_store import DeltaStore
+from pyrsistable.event import COLUMNS
 from pyrsistable.events import (
     Amended,
     Cancelled,
@@ -43,9 +49,9 @@ from pyrsistable.events import (
     _state,
 )
 from pyrsistable.explorer import StoreExplorer
-from pyrsistable.fs_store import RecordFormat
+from pyrsistable.fs_store import _EVENT_SCHEMA, RecordFormat
 from pyrsistable.persistable import Persistable
-from pyrsistable.query import select
+from pyrsistable.query import duckdb_sql, select
 from pyrsistable.sql_store import SQLStore
 
 UTC = dt.UTC
@@ -589,46 +595,44 @@ def test_delta_events_written_at_the_same_moment(tmp_path, monkeypatch):
         ours.amend({"terms": {"price": 6.0}})
 
 
-def test_ours_stand_over_theirs(theirs, ours, union):
+def test_the_latest_event_wins(theirs, ours, union):
     assert ours.state() == theirs.state() == {"holidays": {BOXING: "Boxing Day"}}
     # Our store has no events yet, and reading does not copy the calendar into it
     assert numbered(ours) == [(1, Created)]
 
     expected = ours.amend({"holidays": {FUNERAL: "State funeral (expected)"}})
-    assert expected.number == 2
+    # Numbered among the events of our own store
+    assert expected.number == 1
     assert ours.state()["holidays"][FUNERAL] == "State funeral (expected)"
     assert FUNERAL not in theirs.state()["holidays"]
 
-    # The back store writes without knowing about our event. Ours still wins, however many times they write
+    # The back store writes later, without knowing about our event. Theirs is the latest, so it wins
     official = theirs.amend({"holidays": {FUNERAL: "Bank Holiday", EASTER: "Easter"}})
-    theirs.amend({"holidays": {FUNERAL: "Bank Holiday for the State Funeral"}})
-    assert official.number == expected.number
     assert ours.state()["holidays"] == {
         BOXING: "Boxing Day",
-        FUNERAL: "State funeral (expected)",
+        FUNERAL: "Bank Holiday",
         EASTER: "Easter",
     }
-    assert [e.number for e in ours.events()] == [1, 2, 3, 2]
-    assert ours.active()[-1] == expected
-
-    # Once we delete ours, theirs takes effect
-    assert ours.delete(expected).number == 4
-    assert ours.state()["holidays"][FUNERAL] == "Bank Holiday for the State Funeral"
+    assert numbered(ours) == [(1, Created), (1, Amended), (2, Amended)]
+    assert ours.events()[1:] == [expected, official]
+    # ...until we write again
+    ours.amend({"holidays": {FUNERAL: "State funeral"}})
+    assert ours.state()["holidays"][FUNERAL] == "State funeral"
 
     # We can delete one of their events. It has the same number as one of ours, and the right one is deleted
     ours.delete(official)
     assert ours.state()["holidays"] == {
         BOXING: "Boxing Day",
-        FUNERAL: "Bank Holiday for the State Funeral",
+        FUNERAL: "State funeral",
     }
     assert theirs.state()["holidays"][EASTER] == "Easter"
 
-    # We remove a value of theirs, and it stays removed even when they restate their whole state
+    # We remove a value of theirs, and it is back when they later restate their whole state
     ours.remove(("holidays", BOXING))
-    theirs.create(
-        {"holidays": {BOXING: "Boxing Day", EASTER: "Easter Monday"}}, restate=True
-    )
-    assert ours.state() == {"holidays": {EASTER: "Easter Monday"}}
+    assert BOXING not in ours.state()["holidays"]
+    restated = {"holidays": {BOXING: "Boxing Day", EASTER: "Easter Monday"}}
+    theirs.create(restated, restate=True)
+    assert ours.state() == restated
     # They cancel the timeline, and we can delete their cancellation
     cancel = theirs.cancel()
     assert ours.cancelled()
@@ -636,81 +640,34 @@ def test_ours_stand_over_theirs(theirs, ours, union):
     assert theirs.cancelled() and not ours.cancelled()
 
 
-def test_provisional_gives_way(theirs, ours):
-    expected = ours.amend({"holidays": {FUNERAL: "Expected"}}, provisional=True)
-    assert expected.provisional
-    gone = ours.remove(("holidays", BOXING), provisional=True)
-    named = ours.amend({"name": "Ours"}, overlay=False, provisional=True)
-    assert ours.state() == {"holidays": {FUNERAL: "Expected"}, "name": "Ours"}
+def test_an_event_is_applied_after_those_its_writer_saw(theirs, ours, monkeypatch):
+    """However far behind the writer's clock is"""
+    last = theirs.events()[-1].object_entry_time
+    assert last
 
-    # Our provisional events do not give way to an event of theirs that touches different values
-    theirs.amend({"holidays": {EASTER: "Easter"}})
-    assert ours.active()[-3:] == [expected, gone, named]
+    class Behind(dt.datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return dt.datetime(2000, 1, 1, tzinfo=tz)
 
-    # Each one gives way when they write an event touching the same value, or a value containing it
-    theirs.amend({"holidays": {FUNERAL: "Bank Holiday"}})
-    assert ours.active()[-2:] == [gone, named]
-    assert ours.state()["holidays"] == {FUNERAL: "Bank Holiday", EASTER: "Easter"}
-    theirs.amend({"name": "London"}, overlay=False)
-    assert ours.active()[-1] == gone and ours.state()["name"] == "London"
-    theirs.create({"holidays": {BOXING: "Boxing Day"}}, restate=True)
-    assert ours.active() == theirs.active()
-    assert ours.state() == {"holidays": {BOXING: "Boxing Day"}}
-
-    # A provisional event written after seeing all of theirs stands until they write again
-    again = ours.create({"holidays": {}, "note": None}, restate=True, provisional=True)
-    assert ours.state() == {"holidays": {}}
-    theirs.remove(("holidays", BOXING))
-    assert again not in ours.active()
-
-
-def test_provisional_gives_way_whatever_its_number(theirs, ours):
-    # Our event numbers are ahead of theirs here, so numbers cannot tell us what our writer had seen: `seen` does
-    for name in "abc":
-        ours.amend({"name": name})
-    expected = ours.amend({"holidays": {FUNERAL: "Expected"}}, provisional=True)
-    assert expected.seen == (str(theirs.events()[-1].object_id),)
-    official = theirs.amend({"holidays": {FUNERAL: "Bank Holiday"}})
-    assert official.number < expected.number
-    assert expected not in ours.active()
-    assert ours.state() == {
-        "holidays": {BOXING: "Boxing Day", FUNERAL: "Bank Holiday"},
-        "name": "c",
-    }
-    # A cancellation of theirs touches no values, so our provisional event does not give way to it
-    kept = ours.amend({"name": "d"}, provisional=True)
-    theirs.cancel()
-    assert kept in ours.active() and ours.cancelled()
-
-
-def test_provisional_as_of_a_time_before_the_last_event_it_saw(theirs, ours):
-    start = dt.datetime.now(UTC)
-
-    def day(days: int) -> dt.datetime:
-        return start + dt.timedelta(days=days)
-
-    # Our provisional event is written having seen all of theirs, and takes effect before the last of them
-    named = theirs.amend({"name": "London"}, effective_time=day(1))
-    theirs.amend({"holidays": {EASTER: "Easter"}}, effective_time=day(5))
-    expected = ours.amend({"name": "Ours"}, provisional=True, effective_time=day(2))
-    # As of day 3 the last event our writer saw is not yet in effect. Ours still stands over those it had seen
-    assert ours.active(day(3))[-2:] == [named, expected]
-    # ...and gives way to one it had not seen, once that is in effect
-    theirs.amend({"name": "XLON"}, effective_time=day(3))
-    assert expected in ours.active(day(2)) and expected not in ours.active(day(3))
+    clock = SimpleNamespace(**{**vars(dt), "datetime": Behind})
+    monkeypatch.setattr(persistable_store_base, "dt", clock)
+    named = ours.amend({"name": "Ours"})
+    again = ours.amend({"name": "Ours again"})
+    assert named.object_entry_time == last + dt.timedelta(microseconds=1)
+    assert again.object_entry_time == last + dt.timedelta(microseconds=2)
+    assert ours.events()[1:] == [named, again]
+    assert ours.state()["name"] == "Ours again"
 
 
 def test_of_unions_of_unions(layer, theirs, union):
     nearest = UnionStore(layer("nearest"), union)
     middle, front = XLON.timeline(union), XLON.timeline(nearest)
     middle.amend({"name": "Middle"})
-    front.amend({"name": "Front"})
     theirs.amend({"name": "Back"})
-    assert [e.number for e in front.events()] == [1, 2, 2, 3]
-    assert (theirs.state().get("name"), middle.state().get("name")) == (
-        "Back",
-        "Middle",
-    )
+    front.amend({"name": "Front"})
+    assert numbered(front) == [(1, Created), (1, Amended), (2, Amended), (1, Amended)]
+    assert theirs.state().get("name") == middle.state().get("name") == "Back"
     assert front.state() == {"holidays": {BOXING: "Boxing Day"}, "name": "Front"}
 
 
@@ -773,13 +730,14 @@ def test_events_of_a_class_whose_name_is_not_a_plain_folder_name(union):
 
 
 def test_a_state_is_worked_out_by_the_store(theirs, ours, monkeypatch):
-    """Its events are not read, unless one of them is provisional or has a step of its own"""
+    """Its events are not read: each store leaves out the rows which cannot count, and the rest are folded
+    together"""
     ours.amend({"holidays": {FUNERAL: "State funeral"}, "name": "Ours"})
     theirs.amend({"holidays": {EASTER: "Easter"}, "name": "Theirs"})
     ours.remove(("holidays", BOXING))
     expected = {
         "holidays": {FUNERAL: "State funeral", EASTER: "Easter"},
-        "name": "Ours",
+        "name": "Theirs",
     }
     read = []
     from_rows = Event._from_rows
@@ -793,9 +751,13 @@ def test_a_state_is_worked_out_by_the_store(theirs, ours, monkeypatch):
     assert theirs.state()["name"] == "Theirs"
     assert not read
 
-    ours.amend({"note": "For now"}, provisional=True)
+    # Unless an event has a step of its own, which needs the state before it, so the events of every store
+    deal = DEAL.timeline(ours.store)
+    deal.create({"terms": {"price": 1.0, "quantity": 2.0}})
+    assert deal.state() == {"terms": {"price": 1.0, "quantity": 2.0}} and not read
+    deal.add(EUpsized(by=0.5))
     read.clear()
-    assert ours.state() == expected | {"note": "For now"}
+    assert deal.state() == {"terms": {"price": 1.0, "quantity": 3.0}}
     assert read
 
 
@@ -855,14 +817,19 @@ def test_events_of_our_own_in_a_union(layer, store, union):
     theirs.add(EUpsized(by=1.0))
     ours.amend({"terms": {"price": 50.0}})
     ours.add(EValued(state={"references": {"ISIN": "US1"}}))
-    # Theirs are applied before ours, though this one is written after
+    # Each step is run on the state of every store as it was when the step was written
     upsized = theirs.add(EUpsized(by=0.5))
     assert ours.state() == {
         "terms": {"price": 50.0, "quantity": 3000.0},
-        "references": {"ISIN": "US1", "worth": "150000"},
+        "references": {"ISIN": "US1", "worth": "100000"},
     }
+    ours.add(EValued(state={}))
+    assert ours.state().get("references") == {"ISIN": "US1", "worth": "150000"}
     ours.delete(upsized)
-    assert ours.state().get("references") == {"ISIN": "US1", "worth": "100000"}
+    assert ours.state() == {
+        "terms": {"price": 50.0, "quantity": 2000.0},
+        "references": {"ISIN": "US1", "worth": "100000"},
+    }
     assert theirs.state() == {"terms": {"price": 100.0, "quantity": 3000.0}}
 
 
@@ -968,5 +935,103 @@ def test_states_are_as_applying_each_event(store, union):
         for d in range(8):
             ours = EDeal(f"Random {d}").timeline(union)
             known = ours._read()
-            expected = _state(_active(_as_of(known, dt.datetime.max, at), known))
+            expected = _state(_active(_as_of(known, dt.datetime.max, at)))
             assert ours.state(entry_time=at) == expected
+
+
+def _random_events(rng: random.Random) -> Iterator[Event]:
+    """Events of one timeline, at random, touching values at several depths, some of which are dicts"""
+    keys = "abc"
+
+    def path() -> tuple[str, ...]:
+        return tuple(rng.choice(keys) for _ in range(rng.randrange(1, 4)))
+
+    def state() -> dict[str, Any]:
+        made: dict[str, Any] = {}
+        for _ in range(rng.randrange(0, 4)):
+            *above, last = path()
+            held = made
+            for key in above:
+                held = (
+                    held.setdefault(key, {})
+                    if isinstance(held.get(key, {}), dict)
+                    else held
+                )
+            held[last] = rng.choice([1, 2, {}])
+        return made
+
+    yield Created(state=state())
+    while True:
+        choice = rng.random()
+        if choice < 0.1:
+            yield Created(state=state())
+        elif choice < 0.5:
+            yield Amended(state=state(), overlay=True)
+        elif choice < 0.65:
+            yield Amended(state=state(), overlay=False)
+        else:
+            yield Removed(paths=tuple(path() for _ in range(rng.randrange(1, 3))))
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_rows_left_by_each_store_fold_as_all_of_them(seed):
+    """Of a timeline whose events are in several stores of a union, with entry times which interleave: folding the
+    rows each store leaves (see fold.reduced) gives what folding every row in one order does, and what applying the
+    events in that order does"""
+    rng = random.Random(seed)
+    stores = rng.randrange(1, 4)
+    timeline = Timeline("EDeal", "Random", "EDealState")
+    times = sorted(on(1) + dt.timedelta(seconds=rng.randrange(1000)) for _ in range(12))
+    numbers = [0] * stores
+    # Each event as its entry time, its store's place in the union and itself
+    written: list[tuple[dt.datetime, int, Event]] = []
+    for event, time in zip(_random_events(rng), times, strict=False):
+        at = rng.randrange(stores)
+        numbers[at] += 1
+        written.append(
+            (time, at, replace(event, timeline=timeline, number=numbers[at]))
+        )
+    table = sa.table(
+        "events",
+        *(
+            sa.column(
+                name,
+                {"number": sa.BigInteger(), "row": sa.Integer()}.get(name, sa.Text()),
+            )
+            for name in COLUMNS
+        ),
+    )
+
+    def rows(of: list[tuple[dt.datetime, Event]]) -> pa.Table:
+        return pa.Table.from_pylist(
+            [
+                {**row, "_entry_time": time, "_effective_time": time}
+                for time, e in of
+                for row in e._rows()
+            ],
+            _EVENT_SCHEMA,
+        )
+
+    def run(query: Any, of: list[tuple[dt.datetime, Event]]) -> list[tuple]:
+        sql, params = duckdb_sql(query(table, ("EDeal", "EDealState", ["Random"]), ()))
+        with duckdb.connect() as conn:
+            conn.register("events", rows(of))
+            # Through Arrow, as a store reads them: duckdb's own times need pytz
+            found = conn.sql(sql, params=params).to_arrow_table()
+        return list(zip(*(column.to_pylist() for column in found.columns), strict=True))
+
+    # In the order applied: a stable sort keeps a store's events with the same entry time in the order written
+    in_order = sorted(written, key=lambda w: w[:2])
+    # Every row in one store, numbered in that order
+    as_one = [
+        (time, replace(e, number=i)) for i, (time, _, e) in enumerate(in_order, 1)
+    ]
+    folded = fold.states([run(fold.fold, as_one)], lambda *_: {}).get("Random", {})
+    found = [
+        run(fold.reduced, [(time, e) for time, a, e in written if a == at])
+        for at in range(stores)
+    ]
+    merged = fold.states(
+        [fold.merged(found, ("EDeal", "EDealState", ["Random"]))], lambda *_: {}
+    )
+    assert merged.get("Random", {}) == folded == _state(e for *_, e in in_order)

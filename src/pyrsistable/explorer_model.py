@@ -244,10 +244,8 @@ class TimelineEvent:
     kind: EventKind
     version: Version
     """When the event was written, who wrote it, and from when it takes effect"""
-    provisional: bool = False
     active: bool = True
-    """Whether it counts towards the state. It does not if it has been deleted, or is provisional and has given
-    way."""
+    """Whether it counts towards the state. It does not if it has been deleted."""
     state: JsonValue = None
     """For CREATED and AMENDED: the state, or the part of it, that the event gave"""
     paths: tuple[tuple[str, ...], ...] = ()

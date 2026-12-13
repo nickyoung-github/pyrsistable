@@ -679,7 +679,7 @@ def _build(
 _DUCKDB = PGDialect(paramstyle="qmark")
 
 
-def duckdb_sql(query: sa.Select) -> tuple[str, list[Any]]:
+def duckdb_sql(query: sa.Select | sa.CompoundSelect) -> tuple[str, list[Any]]:
     """query as duckdb's SQL, whose dialect is PostgreSQL's, and its parameters"""
     compiled = query.compile(
         dialect=_DUCKDB, compile_kwargs={"render_postcompile": True}

@@ -4,9 +4,10 @@ An exchange's holiday calendar lives in a central store that we do not fully tru
 a local store placed in front of it, using a UnionStore. The example shows:
 
 - The central store creating the calendar with its holidays.
-- Us adding a holiday we expect before the central store has it, then deleting ours once it does.
-- Us removing a central holiday (the Grinch steals Christmas). It stays removed whatever the central store does next.
-- A provisional holiday of ours, which gives way as soon as the central store publishes its own.
+- Us adding a holiday we expect before the central store has it. The events of both stores are applied in the order
+  they were written, so the latest wins: once the central store has the holiday, its name shows.
+- Us removing a central holiday (the Grinch steals Christmas). It stays removed until the central store says
+  something newer about it.
 - Undoing a mistaken amendment by deleting it rather than amending back, so the history shows what happened.
 """  # noqa: N999
 
@@ -52,11 +53,10 @@ def main():
 
         cal = Calendar("ACME Exchange")
         theirs, ours = cal.timeline(central), cal.timeline(union)
-        christmas, boxing, substitute, new_year = (
+        christmas, boxing, substitute = (
             dt.date(2022, 12, 25),
             dt.date(2022, 12, 26),
             dt.date(2022, 12, 27),
-            dt.date(2023, 1, 2),
         )
         theirs.create(
             CalendarState(holidays={christmas: "Christmas Day", boxing: "Boxing Day"}),
@@ -68,7 +68,7 @@ def main():
         )
 
         # --- A holiday we expect, before the central store has it
-        expected = ours.amend(
+        ours.amend(
             CalendarState(holidays={substitute: "Substitute for Christmas (expected)"}),
             effective_time=as_datetime(9),
         )
@@ -79,9 +79,10 @@ def main():
             CalendarState(holidays={substitute: "Christmas Day (substitute day)"}),
             effective_time=as_datetime(12),
         )
-        show("12 December: the central store adds it too, but ours still wins", ours)
-        ours.delete(expected, effective_time=as_datetime(13))
-        show("13 December: we delete ours, so the central one shows", ours)
+        show(
+            "12 December: the central store adds it too. Theirs is the later event, so its name shows",
+            ours,
+        )
         show(
             "   ...and we can still see the calendar as we had it on 10 December",
             ours,
@@ -96,23 +97,8 @@ def main():
             effective_time=as_datetime(15),
         )
         show(
-            "15 December: the central store renames 25 December, but it stays stolen",
+            "15 December: the central store renames 25 December later, so it is back",
             ours,
-        )
-
-        # --- A provisional holiday: ours only until the central store has its own
-        ours.amend(
-            CalendarState(holidays={new_year: "New Year (expected)"}),
-            provisional=True,
-            effective_time=as_datetime(17),
-        )
-        show("17 December: a provisional holiday of ours", ours)
-        theirs.amend(
-            CalendarState(holidays={new_year: "New Year's Day (substitute)"}),
-            effective_time=as_datetime(18),
-        )
-        show(
-            "18 December: the central store publishes its own, so ours gives way", ours
         )
 
         # --- Undoing an amendment by deleting it
@@ -124,10 +110,10 @@ def main():
         ours.delete(mistaken, effective_time=as_datetime(21))
         show("21 December: we delete that amendment rather than amending back", ours)
 
-        print("\nThe full history: the central store's events, then ours")
+        print("\nThe full history of both stores, in the order it was written")
         for event in ours.events():
             effective = event.object_effective_time
-            print(f"  {event.number:2} {effective:%d %b}: {type(event).__name__}")
+            print(f"  {effective:%d %b}: {type(event).__name__}")
 
 
 if __name__ == "__main__":

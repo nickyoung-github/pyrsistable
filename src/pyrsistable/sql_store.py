@@ -211,7 +211,6 @@ class SQLStore(PersistableStoreBase):
         kinds = {
             "number": BigInteger(),
             "row": Integer(),
-            "provisional": Boolean(),
             "_effective_time": _UTCDateTime(),
             "_entry_time": _UTCDateTime(),
         }

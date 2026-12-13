@@ -186,7 +186,7 @@ test("a timelined object shows its state and the events it comes from", async ()
   const rows = within(events).getAllByRole("row").slice(1);
   expect(rows.map((row) => within(row).getAllByRole("cell").map((cell) => cell.textContent)[1])).toEqual([
     "created",
-    "removedprovisionalnot counted",
+    "removednot counted",
   ]);
   expect(within(rows[1]).getByText("holidays › 2022-12-25")).toBeTruthy();
   // Escape closes a menu without choosing from it
