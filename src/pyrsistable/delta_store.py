@@ -9,7 +9,7 @@ from deltalake import CommitProperties, DeltaTable, write_deltalake
 from deltalake.exceptions import CommitFailedError, DeltaError, TableNotFoundError
 
 from .arrow import ArrowConverter, UnsupportedTypeError
-from .fs_store import FSStore, RecordFormat
+from .fs_store import _EVENT_SCHEMA, _EVENTS, FSStore, RecordFormat
 from .persistable import Persistable
 from .persistable_id import PersistableId
 from .persistable_store import WriteConflictError
@@ -111,6 +111,33 @@ class DeltaStore(FSStore):
     def _file_type(self, path: str) -> pa.StructType:
         return self.__file_types[_folder(path)]
 
+    def __events(self) -> DeltaTable | None:
+        """The table of events, as it now is: None if it is yet to be made"""
+        try:
+            return DeltaTable(
+                self._fs.unstrip_protocol(f"{self._root}/{_EVENTS}"),
+                storage_options=self.__storage_options,
+            )
+        except TableNotFoundError:
+            return None
+
+    def _event_source(self, timeline_type: str) -> list[str]:
+        if not (table := self.__events()):
+            return []
+        return table.file_uris(
+            file_pruning_predicate=[("timeline_type", "=", timeline_type)]
+        )
+
+    def _put_events(self, events: Sequence[dict[str, Any]], entry_time: dt.datetime):
+        # A commit to the one table of events, which is made by the first. It is partitioned by the class of subject
+        write_deltalake(
+            self._fs.unstrip_protocol(f"{self._root}/{_EVENTS}"),
+            pa.Table.from_pylist(list(events), _EVENT_SCHEMA),
+            mode="append",
+            partition_by=["timeline_type"],
+            storage_options=self.__storage_options,
+        )
+
     def _queried(
         self, column: "sa.ColumnElement", path: tuple[str, ...], hint: Any
     ) -> "sa.ColumnElement":
@@ -126,6 +153,7 @@ class DeltaStore(FSStore):
         batches: Sequence[tuple[type[Persistable], list[dict[str, Any]]]],
         entry_time: dt.datetime,
         expected: Mapping[PersistableId, dt.datetime | None],
+        events: Sequence[dict[str, Any]] = (),
     ):
         # A commit per batch, in order, as FSStore writes a file per batch: so not atomic of several types
         versions = {str(i): v for i, v in expected.items()}
@@ -140,6 +168,8 @@ class DeltaStore(FSStore):
                     raise WriteConflictError(
                         f"{typ.__qualname__} was written concurrently, {_ATTEMPTS} times"
                     )
+        if events:
+            self._put_events(events, entry_time)
 
     def __append(
         self,
@@ -206,17 +236,22 @@ class DeltaStore(FSStore):
 
     def compact(self):
         """Merges the files of each table into one, which is faster to read. Those merged are left for vacuum to delete,
-        as they may still be being read"""
+        as they may still be being read. The events are put in order of their timelines, so that reading one timeline
+        skips the rest of the file"""
         with self.__lock:
             for table, _ in self.__all(f"{self._root}/**"):
                 table.optimize.compact()
                 table.create_checkpoint()
+            if events := self.__events():
+                events.optimize.z_order(["timeline", "number"])
+                events.create_checkpoint()
 
     def vacuum(self, retention_hours: int | None = None):
         """Deletes the files which are no longer of their tables, e.g. since compact merged them, and are older than
         retention_hours: by default Delta's, a week"""
         with self.__lock:
-            for table, _ in self.__all(f"{self._root}/**"):
+            tables = [table for table, _ in self.__all(f"{self._root}/**")]
+            for table in (*tables, *filter(None, [self.__events()])):
                 table.vacuum(
                     retention_hours, dry_run=False, enforce_retention_duration=False
                 )

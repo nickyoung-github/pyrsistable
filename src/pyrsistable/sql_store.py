@@ -25,6 +25,7 @@ from sqlalchemy import (
     DateTime,
     Double,
     Engine,
+    Executable,
     FromClause,
     Integer,
     Interval,
@@ -54,6 +55,7 @@ from sqlalchemy.sql.expression import ColumnElement, cast, column, quoted_name
 from sqlalchemy.types import TypeDecorator, TypeEngine
 
 from .arrow import ArrowConverter, UnsupportedTypeError
+from .event import COLUMNS as EVENT_COLUMNS
 from .fs_store import persistable_arrow_converter
 from .persistable import Persistable
 from .persistable_id import PersistableId
@@ -200,6 +202,28 @@ class SQLStore(PersistableStoreBase):
             Column("_recorded", _UTCDateTime(), primary_key=True),
             Column("_schema", _JSON, nullable=False),
         )
+        # Every event, of every timeline, as rows: see event. Its key refuses a second event of the same number
+        text = {"timeline": _KEY, "event_id": _KEY, "target": _KEY}
+        kinds = {
+            "number": BigInteger(),
+            "row": Integer(),
+            "provisional": Boolean(),
+            "_effective_time": _UTCDateTime(),
+            "_entry_time": _UTCDateTime(),
+        }
+        self.__events = Table(
+            "_events",
+            MetaData(schema=schema),
+            *(
+                Column(
+                    name,
+                    text.get(name) or kinds.get(name) or Text(),
+                    primary_key=name in ("timeline", "number", "row"),
+                )
+                for name in EVENT_COLUMNS
+            ),
+        )
+        self.__has_events = False
         self.__tables: dict[type[Persistable], Table] = {}
         # Of the tables known to exist. A redefined type is checked again, as for FSStore
         self.__columns: dict[type[Persistable], Mapping[str, TypeEngine]] = {}
@@ -424,6 +448,17 @@ class SQLStore(PersistableStoreBase):
             )
             return [] if query is None else [*conn.scalars(query)]
 
+    def _events(
+        self, query: Callable[[FromClause], Executable], timeline_type: str
+    ) -> list[tuple]:
+        # The events are not kept apart by timeline_type: a timeline's are found by the table's key
+        with self.__engine.connect() as conn:
+            if not self.__has_events:
+                if not inspect(conn).has_table("_events", schema=self.__schema):
+                    return []
+                self.__has_events = True
+            return [tuple(row) for row in conn.execute(query(self.__events))]
+
     def __field(
         self, records: FromClause, _: type, path: tuple[str, ...], hint: Any
     ) -> ColumnElement:
@@ -556,10 +591,15 @@ class SQLStore(PersistableStoreBase):
         batches: Sequence[tuple[type[Persistable], list[dict[str, Any]]]],
         entry_time: dt.datetime,
         expected: Mapping[PersistableId, dt.datetime | None],
+        events: Sequence[dict[str, Any]] = (),
     ):
         try:
             # Atomic: all the records are written, or, e.g. if any conflict, none. So the batches' order is immaterial
             with self.__engine.begin() as conn:
+                if events:
+                    if not self.__has_events:
+                        self.__events.create(conn, checkfirst=True)
+                    conn.execute(insert(self.__events), list(events))
                 ids = [r["_object_id"] for _, rs in batches for r in rs]
                 self.__set_latest(
                     conn, ids, entry_time, {str(i): v for i, v in expected.items()}
@@ -567,6 +607,7 @@ class SQLStore(PersistableStoreBase):
                 for typ, records in batches:
                     table = self.__table(typ)
                     conn.execute(insert(table), [self.__row(table, r) for r in records])
+            self.__has_events = self.__has_events or bool(events)
         except IntegrityError as e:
             # A key already present, e.g. an object first written concurrently
             raise WriteConflictError(f"Written concurrently: {e.orig}") from None

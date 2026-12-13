@@ -1,29 +1,51 @@
-"""Event-sourced objects: objects whose state is built up from a history of events. Start at Timelined."""
+"""Event-sourced objects: objects whose state is built up from a history of events. Start at Timelined.
+
+The events themselves, and how they are stored, are in event. A state is worked out from them by the stores: see
+fold."""
 
 import datetime as dt
 import json
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, make_dataclass, replace
+from dataclasses import dataclass, make_dataclass, replace
 from functools import cache, partial, reduce
-from itertools import batched, chain
+from itertools import batched, chain, groupby
 from types import get_original_bases
 from typing import Annotated, Any, cast, get_args, get_origin, is_typeddict, overload
 
 from pydantic import BeforeValidator, ConfigDict
 from pydantic_core import to_json
 
-from .persistable import Identifiable, IdField, Persistable, Unique
+from . import fold
+from .event import (
+    COLUMNS,
+    Amended,
+    Cancelled,
+    Created,
+    Deleted,
+    Event,
+    Json,
+    Removed,
+    Timeline,
+    _holds,
+    applied,
+)
+from .persistable import Identifiable, Persistable
 from .persistable_store import PersistableStore
-from .query import col, select
-from .reference import Reference
-from .type_registry import TypeRegistry
+from .persistable_store_base import PersistableStoreBase
 from .typed_cache import type_adapter
 from .union_store import UnionStore
 
-# A state (or part of one) in JSON form, so every key is a string
-type _Json = dict[str, Any]
-# The keys leading to a value inside a state, e.g. ("holidays", "2022-09-19")
-type _Path = tuple[str, ...]
+__all__ = (
+    "Amended",
+    "Cancelled",
+    "Created",
+    "Deleted",
+    "Event",
+    "Removed",
+    "StoredTimeline",
+    "Timeline",
+    "Timelined",
+)
 
 # Stands in for the entry time of a timeline that has never been written: see StoredTimeline._write
 _NEVER = dt.datetime.min.replace(tzinfo=dt.UTC)
@@ -32,8 +54,7 @@ _NEVER = dt.datetime.min.replace(tzinfo=dt.UTC)
 def _given(value: Any) -> Any:
     """Removes every None from a state, at any depth.
 
-    Parquet stores a missing key as null, so it comes back as None: dropping the Nones turns it back into a missing
-    key. The side effect is that setting a key to None is the same as leaving it out.
+    A key that is None is not stored, so setting a key to None is the same as leaving it out.
     """
     if isinstance(value, Mapping):
         return {k: _given(v) for k, v in value.items() if v is not None}
@@ -42,222 +63,35 @@ def _given(value: Any) -> Any:
     return value
 
 
-@dataclass(frozen=True)
-class State[T: Mapping[str, Any]](Unique):
-    """Holds a state so that it can be persisted. A state is a TypedDict, which cannot be persisted on its own, so
-    it is wrapped in one of these and events refer to it by Reference.
-
-    State[CalendarState] is the class that holds CalendarStates. The store needs a separate class for each kind of
-    state, because a class is what gives it a table with fixed columns, so State[CalendarState] is a real subclass
-    of State, registered under the name "CalendarState". Use it to query the stored states.
-    """
-
-    value: T
-
-    def as_json(self) -> _Json:
-        """The state in JSON form, so every key is a string: a date key becomes "2022-09-19", for example."""
-        return type_adapter(type(self)).dump_python(self, mode="json")["value"]
-
-    @classmethod
-    @cache
-    def __class_getitem__(cls, of: Any) -> Any:
-        # Makes the subclass that holds states of the TypedDict `of`. Cached, so there is one per TypedDict
-        if not is_typeddict(of):
-            raise TypeError(f"A state must be a TypedDict: {of!r} is not")
-        made = make_dataclass(
-            of.__name__,
-            [("value", Annotated[of, BeforeValidator(_given)])],
-            bases=(cls,),
-            frozen=True,
-            # Reject keys that the TypedDict does not declare, rather than silently dropping them
-            namespace={"__pydantic_config__": ConfigDict(extra="forbid")},
-        )
-        TypeRegistry().register(of.__name__, made)
-        return made
-
-
-def _merged(base: _Json, over: _Json) -> _Json:
-    # Deep merge: values in `over` replace those in `base`, except that nested dicts are merged key by key
-    return {
-        **base,
-        **{
-            k: _merged(b, v)
-            if isinstance(v, dict) and isinstance(b := base.get(k), dict)
-            else v
-            for k, v in over.items()
-        },
-    }
-
-
-def _without(state: _Json, path: _Path) -> _Json:
-    # The state with the value at `path` removed. If there is nothing at `path`, the state is returned unchanged
-    key, *rest = path
-    if not rest:
-        return {k: v for k, v in state.items() if k != key}
-    held = state.get(key)
-    return (
-        {**state, key: _without(held, tuple(rest))} if isinstance(held, dict) else state
+@cache
+def _checked(of: Any) -> Any:
+    # A class holding one state of the TypedDict `of`, to check states with. A TypedDict cannot be told to reject
+    # keys it does not declare, but a class holding one can
+    return make_dataclass(
+        of.__name__,
+        [("value", Annotated[of, BeforeValidator(_given)])],
+        frozen=True,
+        namespace={"__pydantic_config__": ConfigDict(extra="forbid")},
     )
-
-
-def _holds(state: Any, path: _Path) -> bool:
-    # Whether the state has a value at `path`
-    return not path or (
-        isinstance(state, dict)
-        and path[0] in state
-        and _holds(state[path[0]], path[1:])
-    )
-
-
-def _leaves(state: _Json, at: _Path = ()) -> Iterator[_Path]:
-    # The path to every value in the state that is not itself a (non-empty) dict
-    for key, value in state.items():
-        if isinstance(value, dict) and value:
-            yield from _leaves(value, (*at, key))
-        else:
-            yield (*at, key)
-
-
-@dataclass(frozen=True)
-class Timeline(Identifiable):
-    """Identifies one state of one subject, e.g. the PositionState of a particular deal. Every event refers to one.
-
-    It is rewritten each time an event is added. That is what stops two writers adding events at the same time: the
-    second one is writing a timeline that has changed since they read it, so the store raises a WriteConflictError.
-    """
-
-    subject: IdField[str]
-    """The object_id of the subject"""
-    of: IdField[str]
-    """The name of the state's TypedDict"""
-    last: str = field(default="", compare=False)
-    """The object_id of the most recent event in this store.
-
-    Ignored when comparing timelines. Otherwise an event would stop being equal to itself once later events had been
-    written, because it would be read back with a newer timeline.
-    """
-
-
-@dataclass(frozen=True, kw_only=True)
-class Event(Unique):
-    """Base class of the events in a timeline. Events are written by the methods of StoredTimeline, not directly.
-
-    An event holds no time of its own. Like any stored object it has an effective time and an entry time, which you
-    can read from its object_effective_time and object_entry_time.
-    """
-
-    timeline: Reference[Timeline]
-    number: int
-    """Its position in the timeline: one more than the highest number the writer could see, in any store of the
-    union"""
-    provisional: bool = False
-    """Only matters in a UnionStore. Normally our event wins over events in the stores behind ours. A provisional
-    event instead gives way: it is ignored once a store behind gets an event that we had not seen and that changes
-    any of the same values."""
-    seen: tuple[str, ...] = ()
-    """Only set in a UnionStore: for each store behind ours, the object_id of the last event the writer saw there.
-    This is how we tell which of their events were written without our writer knowing about them."""
-
-    def apply(self, state: _Json) -> _Json:
-        """Returns the state after this event, given the state before it.
-
-        The default is no change, which suits events that do not touch the state (Deleted, Cancelled).
-        """
-        return state
-
-    def affects(self) -> Iterable[_Path]:
-        """The paths of the values this event sets or removes. The empty path means the whole state."""
-        return ()
-
-    def overlaps(self, other: "Event") -> bool:
-        """Whether the two events touch any of the same values.
-
-        They do if a path of one equals, or leads into, a path of the other: ("holidays",) overlaps
-        ("holidays", "2022-09-19").
-        """
-        return any(
-            p[:n] == q[:n]
-            for p in self.affects()
-            for q in other.affects()
-            for n in (min(len(p), len(q)),)
-        )
-
-
-@dataclass(frozen=True, kw_only=True)
-class Created(Event):
-    """Sets the whole state, replacing whatever was there before."""
-
-    state: Reference[State]
-
-    def apply(self, state: _Json) -> _Json:
-        return self.state.as_json()
-
-    def affects(self) -> Iterable[_Path]:
-        return ((),)
-
-
-@dataclass(frozen=True, kw_only=True)
-class Amended(Event):
-    """Changes part of the state."""
-
-    state: Reference[State]
-    """Only the keys being changed"""
-    overlay: bool = True
-    """If True, nested dicts are merged into the existing ones. If False, each top-level key given replaces the
-    existing value outright."""
-
-    def apply(self, state: _Json) -> _Json:
-        over = self.state.as_json()
-        return _merged(state, over) if self.overlay else {**state, **over}
-
-    def affects(self) -> Iterable[_Path]:
-        over = self.state.as_json()
-        return _leaves(over) if self.overlay else ((k,) for k in over)
-
-
-@dataclass(frozen=True, kw_only=True)
-class Removed(Event):
-    """Removes values from the state."""
-
-    paths: tuple[tuple[str, ...], ...]
-    """The path to each value removed. Keys are in their JSON form, e.g. a date is "2022-09-19"."""
-
-    def apply(self, state: _Json) -> _Json:
-        return reduce(_without, self.paths, state)
-
-    def affects(self) -> Iterable[_Path]:
-        return self.paths
-
-
-@dataclass(frozen=True, kw_only=True)
-class Deleted(Event):
-    """Undoes another event, as if it had never been written. A Deleted event can itself be deleted."""
-
-    deletes: str
-    """The object_id of the event being deleted.
-
-    Held as text rather than a Reference because the event may live in a store behind ours, and writing a Reference
-    would copy it into our store.
-    """
-
-
-@dataclass(frozen=True, kw_only=True)
-class Cancelled(Event):
-    """Marks the timeline as cancelled. The state is left as it was."""
-
-
-_EVENTS = (Created, Amended, Removed, Deleted, Cancelled)
-for _typ in (Timeline, *_EVENTS):
-    TypeRegistry().register(f"Event{_typ.__name__}", _typ)
 
 
 def _id(event: Event) -> str:
     return str(event.object_id)
 
 
-def _state(events: Iterable[Event]) -> _Json:
+def _state(events: Iterable[Event]) -> Json:
     """The state you get by applying the events in order, starting from an empty state"""
-    return reduce(lambda state, event: event.apply(state), events, {})
+    return reduce(applied, events, {})
+
+
+def _merging(over: Json, base: Any) -> Json:
+    # `over` without the empty dicts that would be merged into a dict `base` already has: they change nothing
+    held = base if isinstance(base, dict) else {}
+    return {
+        k: _merging(v, held.get(k)) if isinstance(v, dict) and v else v
+        for k, v in over.items()
+        if v != {} or not isinstance(held.get(k), dict)
+    }
 
 
 def _deleted(layers: list[list[Event]]) -> set[str]:
@@ -332,13 +166,23 @@ def _active(
     return active
 
 
-def _layers(store: PersistableStore) -> Iterator[PersistableStore]:
+def _layers(store: PersistableStore) -> Iterator[PersistableStoreBase]:
     # The individual stores of a store, front first: a UnionStore's layers (flattened), or just the store itself
     if isinstance(store, UnionStore):
         for layer in store.layers:
             yield from _layers(layer)
     else:
-        yield store
+        yield cast(PersistableStoreBase, store)
+
+
+def _together(timelines: Iterable[Timeline]) -> Iterator[tuple[str, tuple[str, ...]]]:
+    """The object_ids of the timelines, as those which one statement reads: of one class of subject, as a store may
+    keep each class's events apart, and only so many, as a database takes only so many values"""
+    by_type: dict[str, list[str]] = {}
+    for timeline in timelines:
+        by_type.setdefault(timeline.subject_type, []).append(str(timeline.object_id))
+    for timeline_type, ids in by_type.items():
+        yield from ((timeline_type, some) for some in batched(ids, 10_000))
 
 
 def _read(
@@ -347,16 +191,101 @@ def _read(
     """The events of each of the timelines, read together. For each, they are those of each store, back store first,
     each store's in the order written"""
     layers = list(reversed(list(_layers(store))))
+    by_id = {str(timeline.object_id): timeline for timeline in timelines}
     events: dict[Timeline, list[list[Event]]] = {
-        timeline: [[] for _ in layers] for timeline in timelines
+        timeline: [[] for _ in layers] for timeline in by_id.values()
     }
-    # A query for each so many, as a database takes only so many values
-    for some in batched(events, 10_000):
-        found = select(*_EVENTS).where(lambda e, some=some: col(e.timeline).in_(some))
+    for timeline_type, some in _together(by_id.values()):
         for at, layer in enumerate(layers):
-            for event in sorted(layer.exec(found), key=lambda e: e.number):
-                events[event.timeline][at].append(event)
+            rows: Iterator[dict[str, Any]] = (
+                dict(zip(COLUMNS, row, strict=True))
+                for row in layer._events(
+                    lambda table, some=some: fold.every(table, some), timeline_type
+                )
+            )
+            for (timeline, _), of_event in groupby(
+                rows, key=lambda row: (row["timeline"], row["event_id"])
+            ):
+                event = Event._from_rows(by_id[timeline], list(of_event))
+                events[by_id[timeline]][at].append(event)
     return events
+
+
+def _folded(
+    store: PersistableStore,
+    timelines: Iterable[Timeline],
+    effective_time: dt.datetime = dt.datetime.max,
+    entry_time: dt.datetime = dt.datetime.max,
+) -> dict[Timeline, tuple[Json, bool]]:
+    """The state of each of the timelines as of the times, and whether it is cancelled.
+
+    Each store of a union works out the state its own events make, and those are put together here. Only three kinds
+    of event are read into Python: those that delete another or cancel their timeline (which decide what counts),
+    those with a step of their own (see Event.apply), and all of a timeline that has a provisional event, which is
+    then worked out here as it always was.
+    """
+    layers = list(reversed(list(_layers(store))))
+    by_id = {str(timeline.object_id): timeline for timeline in timelines}
+    times = effective_time, entry_time
+    found: dict[Timeline, tuple[Json, bool]] = {}
+    # The events of the timelines that have events with a step of their own, by object_id, read when first needed
+    replayed: dict[str, dict[str, Event]] = {}
+
+    def replay(timeline: str, state: Json, event_id: str) -> Json:
+        if timeline not in replayed:
+            read = _read(store, [by_id[timeline]])[by_id[timeline]]
+            replayed[timeline] = {_id(e): e for e in chain.from_iterable(read)}
+        return replayed[timeline][event_id].apply(state)
+
+    for timeline_type, some in _together(by_id.values()):
+        heads = [
+            head
+            for layer in layers
+            for head in layer._events(
+                lambda table, some=some: fold.heads(table, some, *times), timeline_type
+            )
+        ]
+        provisional = {timeline for timeline, *_, given in heads if given}
+        if provisional:
+            for timeline, known in _read(
+                store, [by_id[t] for t in provisional]
+            ).items():
+                active = _active(_as_of(known, *times), known)
+                cancelled = any(isinstance(e, Cancelled) for e in active)
+                found[timeline] = _state(active), cancelled
+
+        # As _deleted has it, of the events which delete another alone
+        withdrawn: set[str] = set()
+        for _, event_id, _, action, target, _ in sorted(
+            heads, key=lambda head: -head[2]
+        ):
+            if action == "withdraw" and event_id not in withdrawn:
+                withdrawn.add(target)
+        cancelled_ = {
+            timeline
+            for timeline, event_id, _, action, *_ in heads
+            if action == "cancel" and event_id not in withdrawn
+        }
+        if plain := [timeline for timeline in some if timeline not in provisional]:
+            gone = sorted(withdrawn)
+            states = fold.states(
+                [
+                    layer._events(
+                        lambda table, plain=plain, gone=gone: fold.fold(
+                            table, plain, gone, *times
+                        ),
+                        timeline_type,
+                    )
+                    for layer in layers
+                ],
+                replay,
+            )
+            for timeline in plain:
+                found[by_id[timeline]] = (
+                    states.get(timeline, {}),
+                    timeline in cancelled_,
+                )
+    return found
 
 
 def _text(key: Any) -> str:
@@ -368,14 +297,15 @@ def _text(key: Any) -> str:
 class StoredTimeline[T: Mapping[str, Any]]:
     """One state of one subject, as held in a particular store. Get one from subject.timeline(store).
 
-    The state is never stored directly. It is worked out by applying the timeline's events in order. Events are only
-    ever added, using these methods:
+    The state is never stored directly. It is worked out from the timeline's events, which are only ever added,
+    using these methods:
 
     - create: set the whole state
     - amend: change part of it
     - remove: remove values from it
     - delete: undo an earlier event, as if it had never happened
     - cancel: mark the timeline as cancelled
+    - add: write an event of a class of your own
 
     Each method checks the change is allowed, writes one event and returns it. With a UnionStore the event goes to
     the front store, and the events of every store in the union are read.
@@ -397,13 +327,15 @@ class StoredTimeline[T: Mapping[str, Any]]:
         timeline = self.timeline
         return _read(self.store, [timeline])[timeline]
 
-    def _valid(self, state: _Json) -> T:
+    def _valid(self, state: Json) -> T:
         # Turns a state in JSON form back into the TypedDict, checking it on the way
         return type_adapter(self.of).validate_json(to_json(state))
 
-    def _state(self, state: T) -> State:
-        # Wraps a state in the object that is persisted
-        return type_adapter(State[self.of]).validate_python({"value": state})
+    def _json(self, state: T) -> Json:
+        # Checks a state, or part of one, and turns it into JSON form, in which events hold it
+        adapter = type_adapter(_checked(self.of))
+        checked = adapter.validate_python({"value": state})
+        return adapter.dump_python(checked, mode="json")["value"]
 
     def events(
         self,
@@ -436,8 +368,13 @@ class StoredTimeline[T: Mapping[str, Any]]:
         effective_time: dt.datetime = dt.datetime.max,
         entry_time: dt.datetime = dt.datetime.max,
     ) -> T:
-        """The current state. Empty if nothing has been created."""
-        return self._valid(_state(self.active(effective_time, entry_time)))
+        """The current state. Empty if nothing has been created.
+
+        It is worked out by the store, from the rows it holds for the events, so the events themselves are not read.
+        """
+        timeline = self.timeline
+        found = _folded(self.store, [timeline], effective_time, entry_time)
+        return self._valid(found[timeline][0])
 
     def cancelled(
         self,
@@ -445,9 +382,8 @@ class StoredTimeline[T: Mapping[str, Any]]:
         entry_time: dt.datetime = dt.datetime.max,
     ) -> bool:
         """Whether the timeline has been cancelled (and the cancellation not deleted)"""
-        return any(
-            isinstance(e, Cancelled) for e in self.active(effective_time, entry_time)
-        )
+        timeline = self.timeline
+        return _folded(self.store, [timeline], effective_time, entry_time)[timeline][1]
 
     def create(
         self,
@@ -465,7 +401,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         leaves the event out. It does not change the order events are applied in, which is always the order they
         were written in. The other methods that write an event take it too.
         """
-        said = {"state": self._state(state), "provisional": provisional}
+        said = {"state": state, "provisional": provisional}
         return self._write(Created, effective_time, restate, **said)
 
     def amend(
@@ -480,11 +416,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
         overlay: see Amended.overlay.
         """
-        said = {
-            "state": self._state(state),
-            "overlay": overlay,
-            "provisional": provisional,
-        }
+        said = {"state": state, "overlay": overlay, "provisional": provisional}
         return self._write(Amended, effective_time, **said)
 
     def remove(
@@ -516,6 +448,20 @@ class StoredTimeline[T: Mapping[str, Any]]:
         """Marks the timeline as cancelled. After this, the only change allowed is deleting the cancellation."""
         return self._write(Cancelled, effective_time)
 
+    def add[E: Event](
+        self,
+        kind: type[E],
+        *,
+        effective_time: dt.datetime = dt.datetime.max,
+        **said: Any,
+    ) -> E:
+        """Writes an event of a class of your own: a subclass of Event, or of one of the events above. Register
+        the class with the TypeRegistry first, as for any class that is stored.
+
+        said: the event's own fields. A field named state is checked as a state is, as for create and amend.
+        """
+        return self._write(kind, effective_time, **said)
+
     def _write[E: Event](
         self,
         kind: type[E],
@@ -532,22 +478,27 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
         if cancel and said.get("deletes") != cancel:
             raise ValueError(f"{self} is cancelled")
-        if kind is Created and created and not restate:
-            raise ValueError(
-                f"{self} has already been created: pass restate=True to replace it"
-            )
-        if kind in (Amended, Removed, Cancelled) and not created:
+        if issubclass(kind, Created):
+            if created and not restate:
+                raise ValueError(
+                    f"{self} has already been created: pass restate=True to replace it"
+                )
+        elif not issubclass(kind, Deleted) and not created:
             raise ValueError(f"{self} has not been created")
-        if kind is Deleted and said["deletes"] not in (
+        if issubclass(kind, Deleted) and said["deletes"] not in (
             set(map(_id, known)) - _deleted(layers)
         ):
             raise ValueError(
                 f"The event is not part of {self}, or has already been deleted"
             )
-        if kind is Removed and (
+        if issubclass(kind, Removed) and (
             missing := [p for p in said["paths"] if not _holds(before, p)]
         ):
             raise ValueError(f"{self} has no {', '.join('.'.join(p) for p in missing)}")
+        if "state" in said:
+            said["state"] = self._json(said["state"])
+            if issubclass(kind, Amended) and said.get("overlay", True):
+                said["state"] = _merging(said["state"], before)
 
         event = kind(
             timeline=self.timeline,
@@ -567,7 +518,9 @@ class StoredTimeline[T: Mapping[str, Any]]:
         written = replace(event, timeline=timeline)
 
         # With the subject, if this creates it: in one write, so that neither is persisted without the other
-        new = kind is Created and not self.store.read([self.subject.object_id])
+        new = issubclass(kind, Created) and not self.store.read(
+            [self.subject.object_id]
+        )
         self.store.write([*([self.subject] if new else []), written], effective_time)
         return cast(E, written)
 

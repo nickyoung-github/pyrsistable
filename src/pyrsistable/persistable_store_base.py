@@ -21,6 +21,7 @@ from pydantic.json_schema import GenerateJsonSchema, JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from .arrow import UnsupportedTypeError
+from .event import Event
 from .persistable import Persistable
 from .persistable_id import PersistableId
 from .persistable_store import (
@@ -38,6 +39,8 @@ from .reference import (
 from .typed_cache import type_adapter
 
 if TYPE_CHECKING:
+    from sqlalchemy import Executable, FromClause
+
     from .query import Select
 
 
@@ -113,6 +116,7 @@ class PersistableStoreBase(PersistableStore):
         batches: Sequence[tuple[type[Persistable], list[dict[str, Any]]]],
         entry_time: dt.datetime,
         expected: Mapping[PersistableId, dt.datetime | None],
+        events: Sequence[dict[str, Any]] = (),
     ):
         """Stores the records, as _serialise returns them, in batches of one type.
 
@@ -122,7 +126,21 @@ class PersistableStoreBase(PersistableStore):
         expected: the version (entry time) of each object which the write checked for conflicts, None if not persisted,
         or {} if forcing an overwrite. A store able to should raise WriteConflictError, writing nothing, if any has
         since changed, i.e. been written concurrently
+
+        events: rows for the store's table of events (see event.COLUMNS), to be stored with the records
         """
+
+    def _events(
+        self, query: "Callable[[FromClause], Executable]", timeline_type: str
+    ) -> list[tuple]:
+        """The rows which a statement finds in the store's table of events: none if it has no such table yet.
+
+        query: makes the statement, given the table, whose columns are event.COLUMNS
+
+        timeline_type: the class of subject whose events the statement reads (see Event.timeline_type). A store which
+        keeps each class's events apart then reads only those
+        """
+        raise NotImplementedError(f"{self!r} does not store events")
 
     def _ids(self, result: Any) -> tuple[str, Iterable[str]]:
         """The id of the object of a result of _read, and those of the objects it references: its _object_id and
@@ -433,10 +451,17 @@ class PersistableStoreBase(PersistableStore):
         metadata = self.__metadata(effective_time)
         entry_time: dt.datetime = metadata["_entry_time"]
 
+        # An event is stored as rows in the table of events, with the timeline it belongs to, which is an object
+        # like any other
+        objects = list(objects)
+        events = [obj for obj in objects if isinstance(obj, Event)]
+        stamp = {k: metadata[k] for k in ("_effective_time", "_entry_time", "_host", "_user")}  # fmt: skip
+        rows = [{**row, **stamp} for event in events for row in event._rows()]
+
         # Serialise the objects and those they reference, collected as each is serialised
         collector = ReferenceCollector()
         for obj in objects:
-            collector.add(obj)
+            collector.add(obj.timeline if isinstance(obj, Event) else obj)
 
         context: dict[str, Any] = {COLLECTOR: collector}
 
@@ -496,7 +521,7 @@ class PersistableStoreBase(PersistableStore):
         if lost:
             raise IncompatibleSchemaError("; ".join(lost))
 
-        if records:
+        if records or rows:
             expected = {
                 ids[i]: s._entry_time if (s := current.get(i)) else None
                 for i in records
@@ -505,9 +530,13 @@ class PersistableStoreBase(PersistableStore):
                 _batches(records, collector.graph, types),
                 entry_time,
                 {} if force_overwrite else expected,
+                rows,
             )
 
         written = entry_time, metadata["_effective_time"]
+        for event in events:
+            event._set_object_entry_time(entry_time)
+            event._set_object_effective_time(metadata["_effective_time"])
         versions.update(dict.fromkeys(records, written))
         for object_id, (entered, effective) in versions.items():
             for obj in instances[object_id]:
@@ -528,6 +557,10 @@ class PersistableStoreBase(PersistableStore):
         instances: dict[str, list[Persistable]] = {}
         ids: dict[str, PersistableId] = {}
         for obj in objects:
+            if isinstance(obj, Event):
+                raise TypeError(
+                    f"{type(obj).__qualname__} is an event, which a store keeps: delete it from its timeline"
+                )
             object_id = obj.object_id
             ids[text := str(object_id)] = object_id
             instances.setdefault(text, []).append(obj)

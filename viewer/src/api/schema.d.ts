@@ -167,7 +167,7 @@ export interface components {
          * EventKind
          * @enum {string}
          */
-        EventKind: "created" | "amended" | "removed" | "deleted" | "cancelled";
+        EventKind: "created" | "amended" | "removed" | "deleted" | "cancelled" | "custom";
         /**
          * Filter
          * @description A condition that an object must meet to be in the results.

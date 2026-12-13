@@ -20,7 +20,7 @@ from pyrsistable import (
     UnionStore,
     explorer_service,
 )
-from pyrsistable.events import Created, Timelined
+from pyrsistable.events import Amended, Event, Timelined
 from pyrsistable.explorer import StoreExplorer
 from pyrsistable.explorer_model import (
     LATEST,
@@ -105,7 +105,18 @@ class BCalendar(Timelined[BCalendarState]):
     name: IdField[str]
 
 
-for _typ in (BAddress, BCompany, BCustomer, BCalendar, BLoose):
+class BRenamed(Amended):
+    """An event made from one of the library's"""
+
+
+@dataclass(frozen=True, kw_only=True)
+class BMarked(Event):
+    """An event of our own"""
+
+    mark: str
+
+
+for _typ in (BAddress, BCompany, BCustomer, BCalendar, BLoose, BRenamed, BMarked):
     TypeRegistry().register(_typ.__name__, _typ)
 
 LONDON, PARIS = (
@@ -470,6 +481,23 @@ def test_timelined_objects_show_their_states(explorer, store):
         explorer.timeline(str(LONDON.object_id), "BCalendarState")
 
 
+def test_kinds_of_events_of_our_own(explorer, store):
+    """One made from an event of the library's is shown as that. Any other is custom"""
+    timeline = BCalendar(name="XKRX").timeline(store)
+    timeline.create({"name": "Korea"})
+    timeline.add(BRenamed, state={"name": "Korea Exchange"})
+    timeline.add(BMarked, mark="Checked")
+    found = explorer.timeline(str(BCalendar(name="XKRX").object_id), "BCalendarState")
+    assert [e.kind for e in found.events] == [
+        EventKind.CREATED,
+        EventKind.AMENDED,
+        EventKind.CUSTOM,
+    ]
+    assert found.state == {"name": "Korea Exchange"}
+    # Nor are their classes among the types shown
+    assert not {"BRenamed", "BMarked"} & {t.name for t in explorer.types()}
+
+
 def test_events_are_read_together(explorer, store, monkeypatch):
     """Not once for each object listed, nor more than once for a timeline"""
     for name in ("XNYS", "XPAR", "XTKS"):
@@ -477,30 +505,32 @@ def test_events_are_read_together(explorer, store, monkeypatch):
     listed = len(explorer.objects("BCalendar").rows)
     assert listed >= 3
 
-    queried = []
+    asked = []
 
     def counting(layer):
-        exec_ = layer.exec
+        events = layer._events
 
-        def counted(statement, *args):
-            queried.append(statement.types)
-            return exec_(statement, *args)
+        def counted(*args):
+            asked.append(layer)
+            return events(*args)
 
         return counted
 
     for layer in store.layers:
-        monkeypatch.setattr(layer, "exec", counting(layer))
+        monkeypatch.setattr(layer, "_events", counting(layer))
 
     def of_events() -> int:
-        found = sum(Created in types for types in queried)
-        queried.clear()
+        found = len(asked)
+        asked.clear()
         return found
 
-    # Of each store: once for the calendars of a page, however many they are
+    # Each store is asked twice for the calendars of a page, however many they are: for the events which decide
+    # which others count, then for the states
     assert len(explorer.objects("BCalendar").rows) == listed
-    assert of_events() == len(store.layers)
+    assert of_events() == 2 * len(store.layers)
     explorer.read(str(BCalendar(name="XNYS").object_id))
-    assert of_events() == len(store.layers)
+    assert of_events() == 2 * len(store.layers)
+    # And once for the events of a timeline
     explorer.timeline(str(BCalendar(name="XNYS").object_id), "BCalendarState")
     assert of_events() == len(store.layers)
 

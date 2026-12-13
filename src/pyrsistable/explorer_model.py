@@ -231,6 +231,8 @@ class EventKind(StrEnum):
     REMOVED = "removed"
     DELETED = "deleted"
     CANCELLED = "cancelled"
+    CUSTOM = "custom"
+    """An event of a class of the user's own, which is none of the others nor made from one"""
 
 
 @dataclass(frozen=True, kw_only=True)
