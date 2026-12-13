@@ -10,6 +10,7 @@ from itertools import pairwise
 from pathlib import PurePosixPath
 from types import NoneType, UnionType
 from typing import TYPE_CHECKING, Any, Union, get_args, get_origin
+from urllib.parse import quote
 from uuid import uuid4
 
 import duckdb
@@ -29,6 +30,7 @@ from .arrow import (
     python_value,
     python_values,
 )
+from .event import COLUMNS as EVENT_COLUMNS
 from .held_in_arrow import Held, held
 from .persistable import Persistable
 from .persistable_id import PersistableId
@@ -118,6 +120,26 @@ def _again[**P, T](read: Callable[P, T]) -> Callable[P, T]:
             return sharepoint.patiently(once)
 
     return reading
+
+
+# The folder of a store's table of events (see event), and the types of the table's columns which are not text.
+# Within it is a folder for each class of subject, so that reading one class's events lists and opens only its files
+_EVENTS = "_events"
+_EVENT_TYPES = {
+    "number": pa.int64(),
+    "row": pa.int32(),
+    "provisional": pa.bool_(),
+    "_effective_time": pa.timestamp("us", "UTC"),
+    "_entry_time": pa.timestamp("us", "UTC"),
+}
+_EVENT_SCHEMA = pa.schema(
+    [(name, _EVENT_TYPES.get(name, pa.string())) for name in EVENT_COLUMNS]
+)
+
+
+def _event_folder(timeline_type: str) -> str:
+    # Named as hive names a partition, which is how Delta names it too
+    return f"timeline_type={quote(timeline_type, safe='')}"
 
 
 def _filename(entry_time: dt.datetime) -> str:
@@ -468,6 +490,75 @@ class FSStore(PersistableStoreBase):
             # Given to duckdb by name: see _list
             return self._list(files)
         return self._duckdb_path(files)
+
+    def _event_source(self, timeline_type: str) -> str | list[str]:
+        """What duckdb reads of the events of one class of subject: a glob of their files, or the files, of which
+        there may be none"""
+        extension = "parquet" if self.record_format is RecordFormat.Parquet else "json"
+        files = f"{self._root}/{_EVENTS}/{_event_folder(timeline_type)}/*.{extension}"
+        if self.__reads_sharepoint():
+            return self._list(files)
+        return self._duckdb_path(files)
+
+    def _put_events(self, events: Sequence[dict[str, Any]], entry_time: dt.datetime):
+        """Stores rows of events: those of each class of subject as a file of their own, as the records of a type
+        are"""
+        by_type: dict[str, list[dict[str, Any]]] = {}
+        for row in events:
+            by_type.setdefault(row["timeline_type"], []).append(row)
+        for timeline_type, rows in by_type.items():
+            directory = self._root / _EVENTS / _event_folder(timeline_type)
+            self._fs.makedirs(directory, exist_ok=True)
+            path = directory / _filename(entry_time)
+            if self.record_format is RecordFormat.Parquet:
+                written = pa.BufferOutputStream()
+                pq.write_table(pa.Table.from_pylist(rows, _EVENT_SCHEMA), written)
+                self._put(f"{path}.parquet", written.getvalue().to_pybytes())
+            else:
+                self._put(f"{path}.json", dumps(rows))
+
+    def _events(
+        self, query: "Callable[[sa.FromClause], sa.Executable]", timeline_type: str
+    ) -> list[tuple]:
+        # Lazily, as for queries
+        import sqlalchemy as sa
+
+        from .query import duckdb_sql
+
+        if not (source := self._event_source(timeline_type)):
+            return []
+        kinds = {
+            pa.int64(): sa.BigInteger(),
+            pa.int32(): sa.Integer(),
+            pa.bool_(): sa.Boolean(),
+            pa.string(): sa.Text(),
+        }
+        columns = [
+            sa.column(f.name, kinds.get(f.type, sa.TIMESTAMP(timezone=True)))
+            for f in _EVENT_SCHEMA
+        ]
+        if self.record_format is RecordFormat.Parquet:
+            read = sa.func.read_parquet(source)
+        else:
+            # As the types Parquet holds them as
+            as_duckdb = {pa.int64(): "BIGINT", pa.int32(): "INTEGER", pa.bool_(): "BOOLEAN", pa.string(): "VARCHAR"}  # fmt: skip
+            types = ", ".join(
+                f"'{f.name}': '{as_duckdb.get(f.type, 'TIMESTAMPTZ')}'"
+                for f in _EVENT_SCHEMA
+            )
+            read = sa.func.read_json(
+                source, sa.text("format = 'array'"), sa.text(f"columns = {{{types}}}")
+            )
+        sql, params = duckdb_sql(query(read.table_valued(*columns).alias("events")))  # pyright: ignore[reportArgumentType]
+        try:
+            with self._cursor() as conn:
+                found = conn.sql(sql, params=params).to_arrow_table()
+        except duckdb.IOException:
+            # No events have been written, unless there are files which cannot be read
+            if not isinstance(source, str) or self._list(source):
+                raise
+            return []
+        return list(zip(*(column.to_pylist() for column in found.columns), strict=True))
 
     def _files(self, typ: type[Persistable]) -> list[str]:
         """The Parquet files of typ"""
@@ -987,6 +1078,9 @@ class FSStore(PersistableStoreBase):
         sources = [self._duckdb_path(f) for f in files]
         if self.record_format is RecordFormat.Parquet:
             select, fmt = "SELECT * FROM read_parquet(?)", "parquet"
+            if PurePosixPath(merged).parent.parent.name == _EVENTS:
+                # A timeline's events together, so that reading one skips the rest of the file
+                select += " ORDER BY timeline, number, row"
             # pyarrow's note of the schema, without which duckdb would write e.g. a duration as a plain integer
             if note := self.__noted(files[0])[files[0]][1]:
                 fmt += f", KV_METADATA {{'ARROW:schema': '{note}'}}"
@@ -1004,9 +1098,11 @@ class FSStore(PersistableStoreBase):
         batches: Sequence[tuple[type[Persistable], list[dict[str, Any]]]],
         entry_time: dt.datetime,
         expected: Mapping[PersistableId, dt.datetime | None],
+        events: Sequence[dict[str, Any]] = (),
     ):
         # Files are only added, so writes cannot be checked for concurrent changes: expected is ignored. A file per
-        # batch, in order, so that a reader, or a write failing part way, leaves no reference to an object not written
+        # batch, in order, so that a reader, or a write failing part way, leaves no reference to an object not written.
+        # Events last, so that none is found before its timeline and its subject are
         for typ, records in batches:
             directory = self._directory(typ)
             self._fs.makedirs(directory, exist_ok=True)
@@ -1019,3 +1115,5 @@ class FSStore(PersistableStoreBase):
                 self._put(f"{path}.parquet", written.getvalue().to_pybytes())
             else:
                 self._put(f"{path}.json", dumps(records))
+        if events:
+            self._put_events(events, entry_time)

@@ -24,7 +24,7 @@ class ListStore(PersistableStoreBase):
             ret[typ] = list(latest.values())
         return ret
 
-    def _write(self, batches, entry_time, expected):
+    def _write(self, batches, entry_time, expected, events=()):
         for typ, records in batches:
             self.records.setdefault(typ, []).extend(records)
 

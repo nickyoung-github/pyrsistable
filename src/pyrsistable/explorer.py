@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from itertools import chain
 from types import NoneType, UnionType
-from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -29,14 +29,13 @@ from .events import (
     Deleted,
     Event,
     Removed,
-    State,
     StoredTimeline,
     Timeline,
     Timelined,
     _active,
     _as_of,
+    _folded,
     _id,
-    _read,
     _state,
 )
 from .explorer_model import LATEST, AsOf, Column, Kind, Op, ValueType
@@ -71,7 +70,7 @@ _COMPARISONS = {
     Op.GREATER_OR_EQUAL: operator.ge,
 }
 # The library's own types. A viewer reaches them through an object's timelines, not as tables of their own
-_INTERNAL = (Event, Timeline, State)
+_INTERNAL = (Event, Timeline)
 
 
 def _value_type(hint: Any) -> ValueType:
@@ -136,6 +135,14 @@ def _json(obj: Persistable) -> _Values:
     return type_adapter(type(obj)).dump_python(
         obj, mode="json", context={_ID_ONLY: obj}
     )
+
+
+def _event_kind(event: Event) -> explorer_model.EventKind:
+    # That of the library's event which the event is, or is made from
+    for kind in (Created, Amended, Removed, Deleted, Cancelled):
+        if isinstance(event, kind):
+            return explorer_model.EventKind(kind.__name__.lower())
+    return explorer_model.EventKind.CUSTOM
 
 
 def _version(record: Any) -> explorer_model.Version:
@@ -235,12 +242,11 @@ class StoreExplorer(explorer_model.Explorer):
     def _worked_out(
         self, wanted: Sequence[tuple[Persistable, type]], as_of: AsOf
     ) -> Iterator[JsonValue]:
-        # A state of each Timelined object, worked out from its events: which are read together, for them all
+        # A state of each Timelined object, worked out by the store from its events, for them all together
         timelines = [StoredTimeline(obj, state, self.store).timeline for obj, state in wanted]  # fmt: skip
-        events = _read(self.store, timelines)
+        states = _folded(self.store, timelines, *_times(as_of))
         for timeline in timelines:
-            layers = events[timeline]
-            yield _state(_active(_as_of(layers, *_times(as_of)), layers))
+            yield states[timeline][0]
 
     def types(self) -> tuple[explorer_model.TypeSummary, ...]:
         """Every registered type, whether or not the store has objects of it. The library's own are left out."""
@@ -394,7 +400,6 @@ class StoreExplorer(explorer_model.Explorer):
         layers = StoredTimeline(subject, state, self.store)._read()
         as_of_times = _as_of(layers, *_times(as_of))
         events, active = list(chain.from_iterable(as_of_times)), _active(as_of_times, layers)  # fmt: skip
-        records = self.store.read_records([e.object_id for e in events])
         counted = set(map(_id, active))
         return explorer_model.Timeline(
             object_id=object_id,
@@ -405,13 +410,16 @@ class StoreExplorer(explorer_model.Explorer):
                 explorer_model.TimelineEvent(
                     object_id=_id(e),
                     number=e.number,
-                    kind=explorer_model.EventKind(type(e).__name__.lower()),
-                    version=_version(records[e.object_id]),
+                    kind=_event_kind(e),
+                    version=explorer_model.Version(
+                        entry_time=cast(dt.datetime, e.object_entry_time),
+                        effective_time=cast(dt.datetime, e.object_effective_time),
+                        user=e._written_by[0],
+                        host=e._written_by[1],
+                    ),
                     provisional=e.provisional,
                     active=_id(e) in counted,
-                    state=e.state.as_json()
-                    if isinstance(e, Created | Amended)
-                    else None,
+                    state=e.state if isinstance(e, Created | Amended) else None,
                     paths=e.paths if isinstance(e, Removed) else (),
                     deletes=e.deletes if isinstance(e, Deleted) else None,
                 )

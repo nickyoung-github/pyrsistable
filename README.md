@@ -580,6 +580,7 @@ ours.state()["holidays"][funeral]  # "Bank Holiday for the State Funeral"
   than amending back, so that the history shows what really happened. A deletion can itself be deleted
 - `cancel` marks the timeline as cancelled. Its state is unchanged, and the only change then allowed is deleting
   the cancellation
+- `add` writes an event of a class of your own (see [Events of your own](#events-of-your-own))
 
 Each method checks that the change is allowed (raising a `ValueError` if not), writes one event and returns it.
 To read a timeline:
@@ -621,36 +622,79 @@ after those of the stores behind it, so our changes win over theirs, even over c
 Pass `provisional=True` to an action for the opposite: the event is ignored once a store behind gets an event that
 we had not seen and that changes any of the same values.
 
-#### How events are stored
-Events are ordinary persisted objects, one class per action: `Created`, `Amended`, `Removed`, `Deleted` and
-`Cancelled`. Each refers to:
-- A `Timeline`, which says which state of which object it belongs to
-- For `Created` and `Amended`, an object holding the state. `State[CalendarState]` is its class, and the
-  `TypedDict` is its `value`
-
-So both can be queried:
+#### Events of your own
+An event is a class, and you can write your own: a subclass of `Event`, or of one of the library's events. Register
+it with the `TypeRegistry`, and write it with `add`. It says what it does to the state in one or both of two ways:
+- `effects()` gives the values it sets and removes. The store works out the state from these, as it does from the
+  library's events
+- `apply(state)` is a step in Python, for what depends on the state before it. It is given the state once the
+  event's effects have been made. Such an event is run in Python each time the state is worked out
 
 ```python
-from pyrsistable.events import Amended, Created, State
+from pyrsistable.events import Amended, Event
 
-# A deal's terms have a price
-priced = store.exec(select(State[DealState]).where(lambda s: s.value.terms.price > 100))
-store.exec(select(Created, Amended).where(lambda e: col(e.state).in_(priced)))
+
+@dataclass(frozen=True, kw_only=True)
+class Upsized(Event):
+    """Increases the quantity by a share of itself, which depends on what the quantity was"""
+
+    by: float
+
+    def apply(self, state):
+        return {**state, "quantity": state["quantity"] * (1 + self.by)}
+
+
+class Valued(Amended):
+    """An amendment, then a step of its own"""
+
+    def apply(self, state):
+        return {**state, "worth": state["price"] * state["quantity"]}
+
+
+TypeRegistry().register("Upsized", Upsized)
+TypeRegistry().register("Valued", Valued)
+
+timeline.add(Upsized, by=0.1)
+timeline.add(Valued, state={"price": 99.0})
 ```
+
+Wherever what an event does can be said as values set and removed, say it with the library's events or with
+`effects()`, so that the store does the work.
+
+#### How events are stored
+Events are not stored as other objects are. Every event of every class goes into one table of events in each store,
+named `_events`: a table in `SQLStore`, a folder of files in `FSStore`, a Delta table in `DeltaStore`. An event is
+stored as rows:
+- A first row for the event itself: its timeline, its number, its class's registered name and its own fields
+- Then a row for each value it sets or removes, with the path to the value, e.g. `terms/price/`
+
+Each row also names the class of the object its timeline belongs to, as `timeline_type`. `FSStore` and `DeltaStore`
+keep the events of each class apart, e.g. in `_events/timeline_type=Calendar`, and read only the class asked for.
+
+The store works out a state from those rows, by keeping the last row of each value. So `state()` reads the state,
+not the events. In a `UnionStore`, each store works out the state its own events make, and those are put together.
+Only these events are read and applied in Python: those that delete another or cancel their timeline, those with an
+`apply` of their own, and every event of a timeline that has a provisional event.
+
+Each event refers to a `Timeline`, an ordinary persisted object that says which state of which object it belongs
+to. A `Created` or `Amended` holds the state it gave, or the part of one, as its `state`, in JSON form.
 
 [examples/example-calendar-events.py](examples/example-calendar-events.py) shows a calendar with local overrides,
 and [examples/example-deal-events.py](examples/example-deal-events.py) a deal with terms, positions and feeds.
 
 Note:
-- Timelines need a store that supports queries (see [Querying](#querying))
+- Timelines need SQLAlchemy, as queries do (see [Querying](#querying))
+- An event is read through its timeline. A store does not read, query or delete one as it does other objects
 - Two writers cannot add events to a timeline at the same moment: the second gets a `WriteConflictError` (see
   [Overwriting](#overwriting)). `SQLStore` and `DeltaStore` guarantee this. `FSStore` only catches it if the first
   write has finished before the second is checked
+- `compact()` puts the events of each timeline together, so that reading one timeline skips most of a file
 - Setting a key to `None` is the same as leaving it out
 - A key that the `TypedDict` does not declare is rejected
 - Type checkers treat every key of a `total=False` state as possibly missing, so read them with `get`
-- States are stored under the name of their `TypedDict` (and events as `EventCreated` etc.), so renaming a state
-  class loses track of its events
+- A timeline is found by the name of its state's `TypedDict`, an event's class by its registered name (the
+  library's are `EventCreated` etc.), and an object's events by its own class's registered name, so renaming any of
+  them loses track of the events
 - `state()` raises if the events do not add up to a valid state, e.g. a state with a required key and no events
 
 ### Schema evolution
