@@ -13,7 +13,11 @@ from sqlalchemy.sql.expression import ColumnElement, FunctionElement
 
 from .event import Json, _with, _without, key_path
 
-# One row of what fold finds: the timeline, the run, what to do ("remove", "dict", "set" or "replay"), the path to do
+# The timelines a statement reads: those of one class of object and one state, by the names of their objects. They
+# are given as their timeline_type, their state_type and the names
+type Timelines = tuple[str, str, Sequence[str]]
+
+# One row of what fold finds: the timeline's name, the run, what to do ("remove", "dict", "set" or "replay"), the path to do
 # it at (for "replay", the object_id of the event to run), and the value to set, as JSON
 type Step = tuple[str, int, str, str, str | None]
 
@@ -39,41 +43,95 @@ def _substr(element: Any, compiler: Any, **kw: Any) -> str:
     return f"(substr({path}, 1, length({other})) = {other})"
 
 
-def _where(
+def _as_of(
     table: sa.FromClause,
-    timelines: Sequence[str],
     effective_time: dt.datetime = dt.datetime.max,
     entry_time: dt.datetime = dt.datetime.max,
 ) -> list[ColumnElement[bool]]:
-    """The rows of the timelines, as of the times. A time of max is no limit, and being naive could not be compared
-    with the times stored anyway"""
+    """The rows as of the times. A time of max is no limit, and being naive could not be compared with the times
+    stored anyway"""
     c = table.c
     times = ((c._effective_time, effective_time), (c._entry_time, entry_time))
+    return [column <= time for column, time in times if time != dt.datetime.max]
+
+
+def _where(
+    table: sa.FromClause, timelines: Timelines, *times: dt.datetime
+) -> list[ColumnElement[bool]]:
+    """The rows of the timelines, as of the times"""
+    c = table.c
+    timeline_type, state_type, names = timelines
     return [
-        c.timeline.in_(timelines),
-        *(column <= time for column, time in times if time != dt.datetime.max),
+        c.timeline_type == timeline_type,
+        c.state_type == state_type,
+        c.timeline_name.in_(names),
+        *_as_of(table, *times),
     ]
 
 
-def every(table: sa.FromClause, timelines: Sequence[str]) -> sa.Select:
+def every(table: sa.FromClause, timelines: Timelines) -> sa.Select:
     """Every row of the timelines, an event's together and in order"""
     c = table.c
     return (
         sa.select(table)
         .where(*_where(table, timelines))
-        .order_by(c.timeline, c.number, c.event_id, c.row)
+        .order_by(c.timeline_name, c.number, c.event_id, c.row)
     )
 
 
-def heads(
-    table: sa.FromClause, timelines: Sequence[str], *times: dt.datetime
+def numbered(
+    table: sa.FromClause, timelines: Timelines, numbers: Sequence[int]
 ) -> sa.Select:
+    """The events of the timelines which have any of the numbers: each as its timeline's name and its number. A
+    timeline has one event of each number, so these are what a writer of those numbers would clash with"""
+    c = table.c
+    return sa.select(c.timeline_name, c.number).where(
+        *_where(table, timelines), c.row == 0, c.number.in_(numbers)
+    )
+
+
+def latest(
+    table: sa.FromClause,
+    timeline_type: str,
+    names: Sequence[str] | None,
+    *times: dt.datetime,
+) -> sa.Select:
+    """The event last written of each object of a class, as of the times, whichever of its states it is of: as the
+    object's name, and when and by whom the event was written. So an object is found if it has any event.
+
+    names: those of the objects wanted, or None for every object of the class
+    """
+    c = table.c
+    place = sa.func.row_number().over(
+        partition_by=c.timeline_name, order_by=(c._entry_time.desc(), c.number.desc())
+    )
+    events = (
+        sa.select(
+            c.timeline_name,
+            c._entry_time,
+            c._effective_time,
+            c._user,
+            c._host,
+            place.label("place"),
+        )
+        .where(
+            c.timeline_type == timeline_type,
+            c.row == 0,
+            *(() if names is None else (c.timeline_name.in_(names),)),
+            *_as_of(table, *times),
+        )
+        .subquery("events")
+    )
+    return sa.select(*list(events.c)[:5]).where(events.c.place == 1)
+
+
+def heads(table: sa.FromClause, timelines: Timelines, *times: dt.datetime) -> sa.Select:
     """The events which decide which others count, as of the times: those which withdraw another or cancel their
-    timeline, and those which are provisional. Each as its timeline, object_id, number, action, the event it
+    timeline, and those which are provisional. Each as its timeline's name, object_id, number, action, the event it
     withdraws and whether it is provisional"""
     c = table.c
     return sa.select(
-        c.timeline, c.event_id, c.number, c.action, c.target, c.provisional
+        c.timeline_name, c.event_id, c.number, c.action, c.target, c.provisional
     ).where(
         *_where(table, timelines, *times),
         c.row == 0,
@@ -83,7 +141,7 @@ def heads(
 
 def fold(
     table: sa.FromClause,
-    timelines: Sequence[str],
+    timelines: Timelines,
     withdrawn: Sequence[str],
     *times: dt.datetime,
 ) -> sa.CompoundSelect:
@@ -97,7 +155,16 @@ def fold(
     """
     c = table.c
     standing = (
-        sa.select(c.timeline, c.number, c.event_id, c.action, c.path, c.parent, c.value)
+        sa.select(
+            # Named by its object alone from here on, as the timelines are of one class and one state
+            c.timeline_name.label("timeline"),
+            c.number,
+            c.event_id,
+            c.action,
+            c.path,
+            c.parent,
+            c.value,
+        )
         .where(
             *_where(table, timelines, *times),
             c.action.in_(("set", "remove", "replay")),
@@ -241,9 +308,10 @@ _NO_VALUE = sa.cast(sa.null(), sa.Text())
 def states(
     folded: Sequence[Sequence[Step]], replay: Callable[[str, Json, str], Json]
 ) -> dict[str, Json]:
-    """The state of each timeline, from what fold found in each store of a union, the store furthest back first.
+    """The state of each timeline, by its name, from what fold found in each store of a union, the store furthest
+    back first.
 
-    replay: runs an event which needs Python, given its timeline, the state before it and its object_id
+    replay: runs an event which needs Python, given its timeline's name, the state before it and its object_id
     """
     patches: dict[str, dict[tuple[int, int], list[tuple[str, str, str | None]]]] = {}
     for layer, steps in enumerate(folded):

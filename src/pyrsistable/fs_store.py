@@ -34,7 +34,7 @@ from .event import COLUMNS as EVENT_COLUMNS
 from .held_in_arrow import Held, held
 from .persistable import Persistable
 from .persistable_id import PersistableId
-from .persistable_store import IncompatibleSchemaError
+from .persistable_store import IncompatibleSchemaError, WriteConflictError
 from .persistable_store_base import (
     PersistableStoreBase,
     _check_json,
@@ -516,6 +516,34 @@ class FSStore(PersistableStoreBase):
                 self._put(f"{path}.parquet", written.getvalue().to_pybytes())
             else:
                 self._put(f"{path}.json", dumps(rows))
+
+    def _check_events(self, events: Sequence[dict[str, Any]]):
+        """Raises WriteConflictError if a timeline already has an event of the number of one of these, i.e. another
+        writer has added an event to it since this one read it"""
+        from . import fold  # Lazily: it needs sqlalchemy
+
+        numbers: dict[tuple[str, str], set[tuple[str, int]]] = {}
+        for row in events:
+            if row["row"] == 0:
+                of = row["timeline_type"], row["state_type"]
+                numbers.setdefault(of, set()).add((row["timeline_name"], row["number"]))
+        for (timeline_type, state_type), wanted in numbers.items():
+            names, of_events = (sorted(set(each)) for each in zip(*wanted, strict=True))
+            timelines = timeline_type, state_type, names
+            found = self._events(
+                lambda table, timelines=timelines, of_events=of_events: fold.numbered(
+                    table, timelines, of_events
+                ),
+                timeline_type,
+            )
+            if clashes := sorted(wanted & set(found)):
+                raise WriteConflictError(
+                    "Written concurrently: "
+                    + "; ".join(
+                        f"{state_type} of {timeline_type}/{name} already has an event numbered {number}"
+                        for name, number in clashes
+                    )
+                )
 
     def _events(
         self, query: "Callable[[sa.FromClause], sa.Executable]", timeline_type: str
@@ -1080,7 +1108,7 @@ class FSStore(PersistableStoreBase):
             select, fmt = "SELECT * FROM read_parquet(?)", "parquet"
             if PurePosixPath(merged).parent.parent.name == _EVENTS:
                 # A timeline's events together, so that reading one skips the rest of the file
-                select += " ORDER BY timeline, number, row"
+                select += " ORDER BY state_type, timeline_name, number, row"
             # pyarrow's note of the schema, without which duckdb would write e.g. a duration as a plain integer
             if note := self.__noted(files[0])[files[0]][1]:
                 fmt += f", KV_METADATA {{'ARROW:schema': '{note}'}}"
@@ -1100,9 +1128,10 @@ class FSStore(PersistableStoreBase):
         expected: Mapping[PersistableId, dt.datetime | None],
         events: Sequence[dict[str, Any]] = (),
     ):
-        # Files are only added, so writes cannot be checked for concurrent changes: expected is ignored. A file per
-        # batch, in order, so that a reader, or a write failing part way, leaves no reference to an object not written.
-        # Events last, so that none is found before its timeline and its subject are
+        # Files are only added, so writes cannot be checked for concurrent changes: expected is ignored, and an event
+        # of a number its timeline already has is refused only if that one had been written by now. A file per
+        # batch, in order, so that a reader, or a write failing part way, leaves no reference to an object not written
+        self._check_events(events)
         for typ, records in batches:
             directory = self._directory(typ)
             self._fs.makedirs(directory, exist_ok=True)

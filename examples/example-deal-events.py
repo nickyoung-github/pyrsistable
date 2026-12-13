@@ -13,13 +13,11 @@ booked.
 """  # noqa: N999
 
 import datetime as dt
-from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import TypedDict
 
 from pyrsistable import (
     FSStore,
-    IdField,
     PersistableStore,
     TypeRegistry,
     UnionStore,
@@ -48,9 +46,7 @@ class FeedState(TypedDict, total=False):
     """For each system, the number of the terms event last sent to it"""
 
 
-@dataclass(frozen=True)
-class Deal(Timelined[DealState, PositionState, FeedState]):
-    deal_id: IdField[str]
+class Deal(Timelined[DealState, PositionState, FeedState]): ...
 
 
 TypeRegistry().register("Deal", Deal)
@@ -88,7 +84,7 @@ def main():
         desk = FSStore(f"file://{desk_dir}")
         # Our own store in front of the desk's
         ours = UnionStore(FSStore(f"file://{our_dir}"), desk)
-        deal = Deal(deal_id="GE-10Y")
+        deal = Deal("GE-10Y")
         terms, positions = deal.timeline(desk), deal.timeline[PositionState](desk)
 
         # --- The terms: create, amend, then delete the amendment

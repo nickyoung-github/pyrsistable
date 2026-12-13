@@ -4,9 +4,9 @@ queries."""
 import datetime as dt
 import random
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, TypedDict, assert_type, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -18,8 +18,12 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 
 from pyrsistable import (
     FSStore,
+    Identifiable,
     IdField,
+    PersistableId,
     PersistableStoreBase,
+    Reference,
+    Referent,
     UnionStore,
     WriteConflictError,
 )
@@ -38,7 +42,10 @@ from pyrsistable.events import (
     _as_of,
     _state,
 )
+from pyrsistable.explorer import StoreExplorer
 from pyrsistable.fs_store import RecordFormat
+from pyrsistable.persistable import Persistable
+from pyrsistable.query import select
 from pyrsistable.sql_store import SQLStore
 
 UTC = dt.UTC
@@ -76,14 +83,10 @@ class ENamed(TypedDict):
     name: str
 
 
-@dataclass(frozen=True)
-class ECalendar(Timelined[ECalendarState]):
-    name: IdField[str]
+class ECalendar(Timelined[ECalendarState]): ...
 
 
-@dataclass(frozen=True)
-class EDeal(Timelined[EDealState, EPositionState, ENamed]):
-    deal_id: IdField[str]
+class EDeal(Timelined[EDealState, EPositionState, ENamed]): ...
 
 
 class ESpecialDeal(EDeal): ...
@@ -128,15 +131,29 @@ for _typ in (ECalendar, EDeal, EUpsized, EValued, ENoted):
     registry.register(_typ.__name__, _typ)
 
 
+class EOddlyNamed(Timelined[ENamed]): ...
+
+
 @dataclass(frozen=True)
-class EOddlyNamed(Timelined[ENamed]):
-    name: IdField[str]
+class EById(Timelined[ENamed]):
+    name: UUID
+
+
+@dataclass(frozen=True)
+class EHolder(Identifiable):
+    key: IdField[str]
+    calendar: Reference[ECalendar]
+    deals: tuple[Reference[EById], ...] = ()
+
+
+registry.register("EById", EById)
+registry.register("EHolder", EHolder)
 
 
 registry.register("E oddly=named 100%", EOddlyNamed)
 
 XLON = ECalendar(name="XLON")
-DEAL = EDeal(deal_id="GE-10Y")
+DEAL = EDeal("GE-10Y")
 BOXING, FUNERAL, EASTER = (
     dt.date(2022, 12, 26),
     dt.date(2022, 9, 19),
@@ -233,41 +250,69 @@ def test_states_of_a_class(store):
     with pytest.raises(TypeError, match="EDeal has no ECalendarState"):
         DEAL.timeline[ECalendarState]
 
-    @dataclass(frozen=True)
-    class Bare(Timelined):
-        name: IdField[str]
+    class Bare(Timelined): ...
 
     with pytest.raises(TypeError, match="Bare is not declared with its states"):
         Bare(name="a").timeline(store)
 
-    @dataclass(frozen=True)
-    class OfDict(Timelined[dict[str, int]]):
-        name: IdField[str]
+    class OfDict(Timelined[dict[str, int]]): ...
 
     with pytest.raises(TypeError, match="The states of OfDict are not TypedDicts"):
         OfDict(name="a").timeline(store)
 
-    # It is an Identifiable, so needs id fields
-    with pytest.raises(TypeError, match="does not define any id fields"):
 
-        class NoIds(Timelined[ECalendarState]): ...
+def test_an_object_is_only_a_name_and_is_not_stored(store):
+    """Nothing is written of it but its events, which name it"""
+    assert isinstance(DEAL, Referent) and issubclass(Identifiable, Referent)
+    assert DEAL.name == "GE-10Y" and DEAL == EDeal("GE-10Y") != ESpecialDeal("GE-10Y")
+    # Its id is its class's registered name and its name, as it is: not a hash of it
+    assert str(DEAL.object_id) == "EDeal/GE-10Y"
+    assert EDeal._of_id(PersistableId.parse("EDeal/GE-10Y")) == DEAL
+    # A name cannot have a "/", as an id is read back by its last one
+    with pytest.raises(ValueError, match="'a/b' has a \"/\", which a name cannot"):
+        EDeal("a/b")
+    # A name may be a UUID, and is one again in an object made from an id, if its class says so
+    by_id = EById(UUID(int=7))
+    assert EById._of_id(PersistableId.parse(str(by_id.object_id))) == by_id
 
-
-def test_a_new_subject_is_written_with_its_first_event(store, monkeypatch):
-    """In one write: so that neither is persisted without the other"""
-    written = []
-    write = store.write
-
-    def counted(objects, *args, **kwargs):
-        written.append({type(o).__name__ for o in objects})
-        write(objects, *args, **kwargs)
-
-    monkeypatch.setattr(store, "write", counted)
     timeline = DEAL.timeline(store)
-    timeline.create({"terms": {"price": 98.5}})
-    timeline.amend({"terms": {"price": 99.0}})
-    assert written == [{"EDeal", "Created"}, {"Amended"}]
-    assert store.read([DEAL.object_id]) and timeline.state() == {"terms": {"price": 99.0}}  # fmt: skip
+    created = timeline.create({"terms": {"price": 98.5}})
+    assert created.timeline == Timeline("EDeal", "GE-10Y", "EDealState")
+    assert created.timeline_type == "EDeal"
+    assert store.read([DEAL.object_id]) == {}
+    # It is not a Persistable, so has none of a stored object's methods, and a store refuses it
+    assert not isinstance(DEAL, Persistable) and not hasattr(DEAL, "write")
+    with pytest.raises(TypeError, match="EDeal is not a Persistable"):
+        store.write([DEAL])  # pyright: ignore[reportArgumentType]
+    # The timelines of one object are apart, as are those of objects of the same name and another class
+    assert DEAL.timeline[EPositionState](store).events() == []
+    assert EOddlyNamed("GE-10Y").timeline(store).events() == []
+
+
+def test_a_reference_to_an_object_is_its_id(store):
+    """The object is made again from the id, as there is nothing stored to read"""
+    holder = EHolder(key="a", calendar=XLON, deals=(EById(UUID(int=7)),))
+    store.write([holder])
+    assert store.read([XLON.object_id]) == {}
+    read = EHolder.read(store, key="a")
+    assert read == holder and read.calendar.timeline(store).events() == []
+    assert isinstance(read.deals[0].name, UUID)
+    # Nor is it among what the holder is recorded as referencing, which a read would then look for
+    assert not store.read_records([holder.object_id])[holder.object_id]._references
+
+    # A query compares the reference with an object, as with any other. There are no fields of it to query
+    assert store.exec(select(EHolder).where(EHolder.c.calendar == XLON)) == [holder]
+    assert (
+        store.exec(select(EHolder).where(EHolder.c.calendar == ECalendar("XPAR"))) == []
+    )
+    with pytest.raises(TypeError, match="is not stored, so has no fields to query"):
+        _ = EHolder.c.calendar.name
+    # And a viewer is given its id, as it is that of any object referred to
+    shown = StoreExplorer(store).read(str(holder.object_id)).values
+    assert (shown["calendar"], shown["deals"]) == (
+        "ECalendar/XLON",
+        [f"EById/{UUID(int=7)}"],
+    )
 
 
 def test_created_amended_and_removed(store):
@@ -280,29 +325,24 @@ def test_created_amended_and_removed(store):
     ):
         with pytest.raises(ValueError, match="EDealState of .* has not been created"):
             act()
-    assert not store.read([DEAL.object_id])
 
     created = timeline.create(
         {"terms": {"price": 98.5, "quantity": 10e6}, "references": {"ISIN": "US1"}}
     )
     assert isinstance(created, Created) and created.number == 1
-    assert created.timeline == Timeline(str(DEAL.object_id), "EDealState")
-    assert created.timeline.last == str(created.object_id)
+    assert created.timeline == Timeline("EDeal", "GE-10Y", "EDealState")
     # The event holds the state it gave, in JSON form
     assert created.state == {
         "terms": {"price": 98.5, "quantity": 10e6},
         "references": {"ISIN": "US1"},
     }
     assert timeline.events() == timeline.active() == [created]
-    # Creating the timeline also writes the subject
-    assert EDeal.read(store, deal_id="GE-10Y") == DEAL
     with pytest.raises(ValueError, match="has already been created"):
         timeline.create({})
 
     # Amending changes only the keys given, merging nested dicts
     amended = timeline.amend({"terms": {"price": 98.6}, "references": {"CUSIP": "1"}})
     assert isinstance(amended, Amended) and amended.number == 2
-    assert amended.timeline.last == str(amended.object_id)
     assert timeline.state() == {
         "terms": {"price": 98.6, "quantity": 10e6},
         "references": {"ISIN": "US1", "CUSIP": "1"},
@@ -410,8 +450,6 @@ def test_as_of_an_effective_time(store):
         on(2),
     )
     assert [e.object_effective_time for e in timeline.events()[:2]] == [on(1), on(2)]
-    # The subject is written with the first event, so it takes effect when that does
-    assert EDeal.read(store, deal_id=DEAL.deal_id, effective_time=on(1)) == DEAL
 
     assert timeline.state(on(1)) == timeline.state(on(3)) == {"terms": {"price": 98.5}}
     assert timeline.state(on(2)) == {"terms": {"price": 98.6}}
@@ -464,7 +502,7 @@ def test_each_state_has_its_timeline(store):
         "lots": [{"quantity": 12e6}],
     }
     # Another subject's timeline is unaffected
-    assert EDeal(deal_id="Other").timeline(store).events() == []
+    assert EDeal("Other").timeline(store).events() == []
 
 
 def test_what_is_left_is_a_state(store):
@@ -478,32 +516,83 @@ def test_what_is_left_is_a_state(store):
     assert timeline.events() == [created]
 
 
+def test_an_empty_dict_merged_in_changes_nothing(store):
+    """Whether or not the state already has a dict there: so an amendment does not depend on the state before it"""
+    timeline = DEAL.timeline(store)
+    timeline.create({"terms": {"price": 98.5}})
+    amended = timeline.amend({"terms": {}, "references": {}})
+    # The event does not hold them, and is read back as it was written
+    assert amended.state == {} and timeline.events()[-1] == amended
+    assert timeline.state() == {"terms": {"price": 98.5}}
+    # Replacing a key outright is how to empty a dict, or to make an empty one
+    timeline.amend({"terms": {}, "references": {}}, overlay=False)
+    assert timeline.state() == {"terms": {}, "references": {}}
+
+
 def test_a_writer_who_has_not_read_the_latest_is_refused(store):
+    """A timeline has one event of each number"""
     timeline = DEAL.timeline(store)
     created = timeline.create({"terms": {"price": 98.5}})
-    read = created.timeline
     amended = timeline.amend({"terms": {"price": 98.6}})
 
-    # Simulate a second writer who read the timeline before the amendment was written
-    late = replace(read, last="theirs")
-    written = read.object_entry_time
-    assert written
-    late._set_object_entry_time(written)
-    with pytest.raises(WriteConflictError, match="since the version written at"):
-        store.write([Cancelled(timeline=late, number=2)])
+    # A second writer who read the timeline before the amendment was written gives its event the same number
+    with pytest.raises(WriteConflictError, match="Written concurrently"):
+        store.write([Cancelled(timeline=created.timeline, number=2)])
     # ...and one who read it before it was created at all
-    first = replace(read, last="theirs")
-    first._set_object_entry_time(dt.datetime.min.replace(tzinfo=UTC))
-    with pytest.raises(WriteConflictError, match="since the version written at"):
-        store.write([Cancelled(timeline=first, number=1)])
+    with pytest.raises(WriteConflictError, match="Written concurrently"):
+        store.write([Cancelled(timeline=created.timeline, number=1)])
     assert timeline.events() == [created, amended]
+    # Not the same number of another state of the object, nor of another object
+    DEAL.timeline[EPositionState](store).create({})
+    EDeal("Other").timeline(store).create({})
+
+
+def test_delta_events_written_at_the_same_moment(tmp_path, monkeypatch):
+    """A commit of events is refused if the table has changed since they were checked, and they are checked again"""
+    store, other = (DeltaStore(f"file://{tmp_path}/events") for _ in range(2))
+    ours, theirs = DEAL.timeline(store), DEAL.timeline(other)
+    check = store._check_events
+    meanwhile: list[Callable[[], Any]] = []
+
+    def checked(events):
+        check(events)
+        # What another writer does between our check and our commit
+        if meanwhile:
+            meanwhile.pop()()
+
+    monkeypatch.setattr(store, "_check_events", checked)
+
+    # The table of events is made by another writer first: ours are then added to it
+    meanwhile.append(lambda: EDeal("Other").timeline(other).create({}))
+    ours.create({"terms": {"price": 1.0}})
+    # An event is added to another timeline: ours is checked again, and written
+    meanwhile.append(
+        lambda: EDeal("Other").timeline(other).amend({"terms": {"price": 2.0}})
+    )
+    ours.amend({"terms": {"price": 3.0}})
+    assert [e.number for e in ours.events()] == [1, 2]
+    # An event is added to our timeline, so with the number of ours: ours is refused
+    meanwhile.append(lambda: theirs.amend({"terms": {"price": 4.0}}))
+    with pytest.raises(
+        WriteConflictError, match="Written concurrently: EDealState of EDeal/GE-10Y.*3"
+    ):
+        ours.amend({"terms": {"price": 5.0}})
+    assert [e.number for e in ours.events()] == [1, 2, 3]
+    assert ours.state() == {"terms": {"price": 4.0}}
+
+    # Refused too if the table changes every time it is tried
+    def always(events):
+        EDeal(uuid4().hex).timeline(other).create({})
+
+    monkeypatch.setattr(store, "_check_events", always)
+    with pytest.raises(WriteConflictError, match="written concurrently, 5 times"):
+        ours.amend({"terms": {"price": 6.0}})
 
 
 def test_ours_stand_over_theirs(theirs, ours, union):
     assert ours.state() == theirs.state() == {"holidays": {BOXING: "Boxing Day"}}
     # Our store has no events yet, and reading does not copy the calendar into it
     assert numbered(ours) == [(1, Created)]
-    assert not union.layers[0].read([XLON.object_id])
 
     expected = ours.amend({"holidays": {FUNERAL: "State funeral (expected)"}})
     assert expected.number == 2
@@ -713,17 +802,25 @@ def test_a_state_is_worked_out_by_the_store(theirs, ours, monkeypatch):
 def test_events_of_our_own(store):
     timeline = DEAL.timeline(store)
     with pytest.raises(ValueError, match="has not been created"):
-        timeline.add(EUpsized, by=0.1)
+        timeline.add(EUpsized(by=0.1))
     timeline.create({"terms": {"price": 100.0, "quantity": 1000.0}})
-    upsized = timeline.add(EUpsized, by=0.5)
+    # An event is made with its own fields alone, and has no timeline or number until it is written
+    ours = EUpsized(by=0.5)
+    assert (ours.number, ours.timeline) == (0, Timeline("", "", ""))
+    with pytest.raises(ValueError, match="EUpsized is not in a timeline.*add"):
+        store.write([ours])
+    upsized = timeline.add(ours)
     assert isinstance(upsized, EUpsized) and upsized.number == 2
+    assert upsized.timeline == timeline.timeline and upsized.by == 0.5
+    with pytest.raises(ValueError, match="has already been written, as number 2"):
+        timeline.add(upsized)
     assert timeline.state() == {"terms": {"price": 100.0, "quantity": 1500.0}}
 
     # The values set by the events between those with steps of their own are worked out by the store
     timeline.amend({"terms": {"price": 101.0}, "references": {"ISIN": "US1"}})
-    noted = timeline.add(ENoted, note="Checked")
-    valued = timeline.add(EValued, state={"terms": {"price": 102.0}})
-    again = timeline.add(EUpsized, by=1.0)
+    noted = timeline.add(ENoted(note="Checked"))
+    valued = timeline.add(EValued(state={"terms": {"price": 102.0}}))
+    again = timeline.add(EUpsized(by=1.0))
     timeline.remove(("references", "ISIN"))
     assert timeline.state() == {
         "terms": {"price": 102.0, "quantity": 3000.0},
@@ -735,7 +832,7 @@ def test_events_of_our_own(store):
     }
     # A state given to an event of our own is checked as any other is
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        timeline.add(EValued, state={"terms": {"prce": 1.0}})
+        timeline.add(EValued(state={"terms": {"prce": 1.0}}))
 
     # Deleting one of them, the steps after it are run on the state without it
     timeline.delete(upsized)
@@ -755,11 +852,11 @@ def test_events_of_our_own(store):
 def test_events_of_our_own_in_a_union(layer, store, union):
     theirs, ours = DEAL.timeline(store), DEAL.timeline(union)
     theirs.create({"terms": {"price": 100.0, "quantity": 1000.0}})
-    theirs.add(EUpsized, by=1.0)
+    theirs.add(EUpsized(by=1.0))
     ours.amend({"terms": {"price": 50.0}})
-    ours.add(EValued, state={"references": {"ISIN": "US1"}})
+    ours.add(EValued(state={"references": {"ISIN": "US1"}}))
     # Theirs are applied before ours, though this one is written after
-    upsized = theirs.add(EUpsized, by=0.5)
+    upsized = theirs.add(EUpsized(by=0.5))
     assert ours.state() == {
         "terms": {"price": 50.0, "quantity": 3000.0},
         "references": {"ISIN": "US1", "worth": "150000"},
@@ -787,7 +884,7 @@ def test_deleted_and_restored_as_of_effective_times(store):
 def test_compacted(store):
     if not hasattr(store, "compact"):
         pytest.skip("Of a store of files")
-    one, other = DEAL.timeline(store), EDeal(deal_id="Other").timeline(store)
+    one, other = DEAL.timeline(store), EDeal("Other").timeline(store)
     for price in (1.0, 2.0, 3.0):
         (one.create if price == 1.0 else one.amend)({"terms": {"price": price}})
         (other.create if price == 1.0 else other.amend)({"terms": {"quantity": price}})
@@ -802,7 +899,9 @@ def test_compacted(store):
     if type(store) is FSStore and store.record_format is RecordFormat.Parquet:
         timelines = [
             row[0]
-            for row in store._events(lambda table: sa.select(table.c.timeline), "EDeal")
+            for row in store._events(
+                lambda table: sa.select(table.c.timeline_name), "EDeal"
+            )
         ]
         assert timelines == sorted(timelines)
     one.amend({"terms": {"price": 4.0}})
@@ -834,7 +933,7 @@ def test_states_are_as_applying_each_event(store, union):
     rng = random.Random(1)
     written = []
     for d in range(8):
-        deal = EDeal(deal_id=f"Random {d}")
+        deal = EDeal(f"Random {d}")
         for _ in range(rng.randrange(2, 10)):
             timeline = deal.timeline(union if d % 4 and rng.random() < 0.6 else store)
             known, active = timeline.events(), timeline.active()
@@ -867,7 +966,7 @@ def test_states_are_as_applying_each_event(store, union):
     # And as of when each third of them had been written
     for at in (written[len(written) * i // 3].object_entry_time for i in (1, 2)):
         for d in range(8):
-            ours = EDeal(deal_id=f"Random {d}").timeline(union)
+            ours = EDeal(f"Random {d}").timeline(union)
             known = ours._read()
             expected = _state(_active(_as_of(known, dt.datetime.max, at), known))
             assert ours.state(entry_time=at) == expected

@@ -4,20 +4,21 @@ An event is not stored as other objects are, with a table for its class and a co
 every class goes into one table of events in each store, as rows: a first row for the event itself, then one for each
 value it sets or removes. A database can then work out a state from them, by keeping the last row of each value.
 
-Each row also names the class of its timeline's subject (timeline_type), e.g. "Calendar". A store may keep the events
-of each class apart, so that reading those of one class does not touch the rest.
+Each row names the timeline its event belongs to, by three things (see Timeline): the class of the object, e.g.
+"Calendar", the object's name, e.g. "XLON", and the state, e.g. "CalendarState". Nothing else is stored of a timeline or
+of its object: they are known only by their events. A store may keep the events of each class apart, so that reading
+those of one class does not touch the rest.
 """
 
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, fields
 from functools import reduce
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, NamedTuple, Self
 
 from pydantic_core import to_json
 
-from .persistable import Identifiable, IdField, Persistable, _check_id_type
-from .reference import Reference
+from .persistable import Persistable, _check_id_type
 from .type_registry import TypeRegistry
 from .typed_cache import type_adapter
 
@@ -31,8 +32,9 @@ type Effect = tuple[str, Path, Any]
 # The columns of a store's table of events. A row is a dict of these
 COLUMNS = (
     "event_id",
-    "timeline",
     "timeline_type",
+    "timeline_name",
+    "state_type",
     "number",
     "row",
     "kind",
@@ -106,34 +108,29 @@ def _holds(state: Any, path: Path) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class Timeline(Identifiable):
-    """Identifies one state of one subject, e.g. the PositionState of a particular deal. Every event refers to one.
+class Timeline(NamedTuple):
+    """Identifies one state of one object, e.g. the PositionState of a particular deal. Every event names one.
 
-    It is rewritten each time an event is added. That is what stops two writers adding events at the same time: the
-    second one is writing a timeline that has changed since they read it, so the store raises a WriteConflictError.
+    It is not stored. A timeline is known only by its events, each row of which holds these three as timeline_type,
+    timeline_name and state_type.
     """
 
-    subject: IdField[str]
-    """The object_id of the subject"""
-    of: IdField[str]
+    type: str
+    """The registered name of the object's class, e.g. Deal"""
+    name: str
+    """The object's name"""
+    state: str
     """The name of the state's TypedDict"""
-    last: str = field(default="", compare=False)
-    """The object_id of the most recent event in this store.
 
-    Ignored when comparing timelines. Otherwise an event would stop being equal to itself once later events had been
-    written, because it would be read back with a newer timeline.
-    """
 
-    @property
-    def subject_type(self) -> str:
-        """The registered name of the subject's class, which its object_id begins with"""
-        return self.subject.rpartition("/")[0]
+# The timeline of an event which has not been written yet
+_NO_TIMELINE = Timeline("", "", "")
 
 
 @dataclass(frozen=True, kw_only=True)
 class Event(Persistable):
-    """Base class of the events in a timeline. Events are written by the methods of StoredTimeline, not directly.
+    """Base class of the events in a timeline. Events are written by the methods of StoredTimeline, not directly:
+    those the library has by create, amend and so on, and one of a class of your own by add.
 
     It is a kind of Persistable of its own, beside Identifiable and Unique. Like a Unique, an event is identified by
     everything it holds. Unlike either, it is stored as rows in its store's table of events (see this module).
@@ -149,10 +146,13 @@ class Event(Persistable):
     can read from its object_effective_time and object_entry_time.
     """
 
-    timeline: Reference[Timeline]
-    number: int
+    timeline: Timeline = _NO_TIMELINE
+    number: int = 0
     """Its position in the timeline: one more than the highest number the writer could see, in any store of the
-    union"""
+    union.
+
+    You give neither this nor the timeline when you make an event of your own. Both are worked out when the event
+    is written, and until then the number is 0."""
     provisional: bool = False
     """Only matters in a UnionStore. Normally our event wins over events in the stores behind ours. A provisional
     event instead gives way: it is ignored once a store behind gets an event that we had not seen and that changes
@@ -180,7 +180,7 @@ class Event(Persistable):
     def timeline_type(self) -> str:
         """The registered name of the class of object its timeline belongs to, e.g. "Calendar". A store may keep the
         events of each apart"""
-        return self.timeline.subject_type
+        return self.timeline.type
 
     def effects(self) -> Iterable[Effect]:
         """The values this event sets and removes, in order. A value set replaces whatever is at its path, and
@@ -221,6 +221,10 @@ class Event(Persistable):
 
     def _rows(self) -> list[dict[str, Any]]:
         """The event as its rows in a table of events, without the times and the writer, which the store adds"""
+        if not self.number:
+            raise ValueError(
+                f"{type(self).__name__} is not in a timeline: write it with StoredTimeline.add"
+            )
         replayed = type(self).apply is not Event.apply
         own = {
             f.name: getattr(self, f.name)
@@ -229,8 +233,9 @@ class Event(Persistable):
         }
         common = {
             "event_id": str(self.object_id),
-            "timeline": str(self.timeline.object_id),
-            "timeline_type": self.timeline_type,
+            "timeline_type": self.timeline.type,
+            "timeline_name": self.timeline.name,
+            "state_type": self.timeline.state,
             "number": self.number,
             "kind": TypeRegistry[Persistable]().registered_name(type(self)),
             "provisional": self.provisional,
@@ -302,8 +307,8 @@ class Amended(Event):
     state: Json
     """Only the keys being changed, in JSON form"""
     overlay: bool = True
-    """If True, nested dicts are merged into the existing ones. If False, each top-level key given replaces the
-    existing value outright."""
+    """If True, nested dicts are merged into the existing ones. An empty dict then changes nothing, so it is left
+    out of the event. If False, each top-level key given replaces the existing value outright."""
 
     _IN_ROWS = ("state",)
 
@@ -349,7 +354,7 @@ class Cancelled(Event):
 
 
 CORE = (Created, Amended, Removed, Deleted, Cancelled)
-for _typ in (Timeline, *CORE):
+for _typ in CORE:
     TypeRegistry().register(f"Event{_typ.__name__}", _typ)
 
 

@@ -535,7 +535,8 @@ A `Timelined` object does not store its state. It stores a history of events, an
 applying them in order. A calendar's holidays or a deal's terms are examples.
 
 Declare the state as a `TypedDict` with `total=False`, so that a change to part of the state can be written as the
-same type. A `Timelined` is an `Identifiable`, so give it id fields:
+same type. A `Timelined` object is only a `name`, a `str` or a `UUID`, which its events are found by. The object
+itself is not stored, and is not a `Persistable`: everything known of it is in its events:
 
 ```python
 from pyrsistable.events import Timelined
@@ -545,13 +546,11 @@ class CalendarState(TypedDict, total=False):
     holidays: dict[dt.date, str]
 
 
-@dataclass(frozen=True)
-class Calendar(Timelined[CalendarState]):
-    name: IdField[str]
+class Calendar(Timelined[CalendarState]): ...
 
 
 xlon, funeral, boxing = (
-    Calendar(name="XLON"),
+    Calendar("XLON"),
     dt.date(2022, 9, 19),
     dt.date(2022, 12, 26),
 )
@@ -571,10 +570,10 @@ ours.state()["holidays"][funeral]  # "Bank Holiday for the State Funeral"
 ```
 
 `timeline(store)` gives the object's timeline in that store. Events are only ever added, with these methods:
-- `create` sets the whole state, and writes the object itself if the store does not have it. Creating a timeline
-  that already exists is an error unless you pass `restate=True`, which replaces the whole state
-- `amend` changes part of the state. Nested dictionaries are merged; pass `overlay=False` to replace each key given
-  instead
+- `create` sets the whole state. Creating a timeline that already exists is an error unless you pass
+  `restate=True`, which replaces the whole state
+- `amend` changes part of the state. Nested dictionaries are merged, so an empty one changes nothing; pass
+  `overlay=False` to replace each key given instead
 - `remove` removes values, each given as the keys leading to it, e.g. `("holidays", funeral)`
 - `delete` undoes an earlier event, as if it had never been written. Use it when a change was a mistake, rather
   than amending back, so that the history shows what really happened. A deletion can itself be deleted
@@ -605,9 +604,7 @@ An object can have several kinds of state, each with its own timeline. `timeline
 `timeline[PositionState](store)` picks another:
 
 ```python
-@dataclass(frozen=True)
-class Deal(Timelined[DealState, PositionState, FeedState]):
-    deal_id: IdField[str]
+class Deal(Timelined[DealState, PositionState, FeedState]): ...
 
 
 deal.timeline[PositionState](
@@ -654,9 +651,11 @@ class Valued(Amended):
 TypeRegistry().register("Upsized", Upsized)
 TypeRegistry().register("Valued", Valued)
 
-timeline.add(Upsized, by=0.1)
-timeline.add(Valued, state={"price": 99.0})
+timeline.add(Upsized(by=0.1))
+timeline.add(Valued(state={"price": 99.0}))
 ```
+
+Make the event with its own fields alone. `add` returns it as it was written, with its timeline and its number.
 
 Wherever what an event does can be said as values set and removed, say it with the library's events or with
 `effects()`, so that the store does the work.
@@ -665,19 +664,26 @@ Wherever what an event does can be said as values set and removed, say it with t
 Events are not stored as other objects are. Every event of every class goes into one table of events in each store,
 named `_events`: a table in `SQLStore`, a folder of files in `FSStore`, a Delta table in `DeltaStore`. An event is
 stored as rows:
-- A first row for the event itself: its timeline, its number, its class's registered name and its own fields
+- A first row for the event itself: its number, its class's registered name and its own fields
 - Then a row for each value it sets or removes, with the path to the value, e.g. `terms/price/`
 
-Each row also names the class of the object its timeline belongs to, as `timeline_type`. `FSStore` and `DeltaStore`
-keep the events of each class apart, e.g. in `_events/timeline_type=Calendar`, and read only the class asked for.
+Each row names the timeline its event belongs to, by three things: the registered name of the object's class as
+`timeline_type`, e.g. `Calendar`, the object's name as `timeline_name`, e.g. `XLON`, and the name of the state's
+`TypedDict` as `state_type`. Nothing else is stored of a timeline or of its object. `FSStore` and `DeltaStore` keep
+the events of each class apart, e.g. in `_events/timeline_type=Calendar`, and read only the class asked for.
 
 The store works out a state from those rows, by keeping the last row of each value. So `state()` reads the state,
 not the events. In a `UnionStore`, each store works out the state its own events make, and those are put together.
 Only these events are read and applied in Python: those that delete another or cancel their timeline, those with an
 `apply` of their own, and every event of a timeline that has a provisional event.
 
-Each event refers to a `Timeline`, an ordinary persisted object that says which state of which object it belongs
-to. A `Created` or `Amended` holds the state it gave, or the part of one, as its `state`, in JSON form.
+Each event holds those three as its `timeline`. A `Created` or `Amended` holds the state it gave, or the part of
+one, as its `state`, in JSON form.
+
+Another object may hold a `Reference` to a `Timelined` object, as to anything which is a `Referent`, i.e. has an
+`object_id`. What is stored of it is that id, which is its class's registered name and its name, e.g. `Calendar/XLON`,
+and the object is made again from that when read. A query may compare such a reference with an object, but cannot
+ask for the object's fields, as none are stored.
 
 [examples/example-calendar-events.py](examples/example-calendar-events.py) shows a calendar with local overrides,
 and [examples/example-deal-events.py](examples/example-deal-events.py) a deal with terms, positions and feeds.
@@ -685,9 +691,13 @@ and [examples/example-deal-events.py](examples/example-deal-events.py) a deal wi
 Note:
 - Timelines need SQLAlchemy, as queries do (see [Querying](#querying))
 - An event is read through its timeline. A store does not read, query or delete one as it does other objects
+- A `Timelined` object has no `read`, `write` or `delete`, as it is not a `Persistable`, and a store given one to
+  write raises a `TypeError`
 - Two writers cannot add events to a timeline at the same moment: the second gets a `WriteConflictError` (see
-  [Overwriting](#overwriting)). `SQLStore` and `DeltaStore` guarantee this. `FSStore` only catches it if the first
-  write has finished before the second is checked
+  [Overwriting](#overwriting)), as a timeline has one event of each number. `SQLStore` and `DeltaStore` guarantee
+  this. `FSStore` only catches it if the first write has finished before the second is checked
+- A name cannot contain a `/`. A subclass may declare `name: UUID`, and an object made again from a reference then
+  has a `UUID` as its name
 - `compact()` puts the events of each timeline together, so that reading one timeline skips most of a file
 - Setting a key to `None` is the same as leaving it out
 - A key that the `TypedDict` does not declare is rejected

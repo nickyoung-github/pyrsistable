@@ -91,9 +91,7 @@ class CalendarState(TypedDict, total=False):
     """Holiday dates and their names"""
 
 
-@dataclass(frozen=True)
-class Calendar(Timelined[CalendarState]):
-    name: IdField[str]
+class Calendar(Timelined[CalendarState]): ...
 
 
 for _typ in (Counterparty, Broker, Trade, Calendar):
@@ -167,7 +165,7 @@ def fill(store: PersistableStore):
     replace(trades[1], notional=30e6).write(store)
 
     # A calendar, whose holidays are built from events
-    holidays = Calendar(name="XLON").timeline(store)
+    holidays = Calendar("XLON").timeline(store)
     christmas, boxing, funeral = (
         dt.date(2022, 12, 25),
         dt.date(2022, 12, 26),

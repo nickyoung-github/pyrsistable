@@ -5,12 +5,22 @@ fold."""
 
 import datetime as dt
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, make_dataclass, replace
 from functools import cache, partial, reduce
 from itertools import batched, chain, groupby
 from types import get_original_bases
-from typing import Annotated, Any, cast, get_args, get_origin, is_typeddict, overload
+from typing import (
+    Annotated,
+    Any,
+    Self,
+    cast,
+    get_args,
+    get_origin,
+    is_typeddict,
+    overload,
+)
+from uuid import UUID
 
 from pydantic import BeforeValidator, ConfigDict
 from pydantic_core import to_json
@@ -29,9 +39,11 @@ from .event import (
     _holds,
     applied,
 )
-from .persistable import Identifiable, Persistable
+from .persistable import Referent
+from .persistable_id import PersistableId
 from .persistable_store import PersistableStore
 from .persistable_store_base import PersistableStoreBase
+from .type_registry import TypeRegistry
 from .typed_cache import type_adapter
 from .union_store import UnionStore
 
@@ -46,9 +58,6 @@ __all__ = (
     "Timeline",
     "Timelined",
 )
-
-# Stands in for the entry time of a timeline that has never been written: see StoredTimeline._write
-_NEVER = dt.datetime.min.replace(tzinfo=dt.UTC)
 
 
 def _given(value: Any) -> Any:
@@ -84,14 +93,16 @@ def _state(events: Iterable[Event]) -> Json:
     return reduce(applied, events, {})
 
 
-def _merging(over: Json, base: Any) -> Json:
-    # `over` without the empty dicts that would be merged into a dict `base` already has: they change nothing
-    held = base if isinstance(base, dict) else {}
-    return {
-        k: _merging(v, held.get(k)) if isinstance(v, dict) and v else v
-        for k, v in over.items()
-        if v != {} or not isinstance(held.get(k), dict)
+def _without_empty_dicts(state: Json) -> Json:
+    """The state without its empty dicts, at any depth, including those left empty by removing the ones they held.
+
+    Merging an empty dict into a state changes nothing, so an amendment that is merged does not hold any.
+    """
+    kept = {
+        key: _without_empty_dicts(value) if isinstance(value, dict) else value
+        for key, value in state.items()
     }
+    return {key: value for key, value in kept.items() if value != {}}
 
 
 def _deleted(layers: list[list[Event]]) -> set[str]:
@@ -175,14 +186,14 @@ def _layers(store: PersistableStore) -> Iterator[PersistableStoreBase]:
         yield cast(PersistableStoreBase, store)
 
 
-def _together(timelines: Iterable[Timeline]) -> Iterator[tuple[str, tuple[str, ...]]]:
-    """The object_ids of the timelines, as those which one statement reads: of one class of subject, as a store may
-    keep each class's events apart, and only so many, as a database takes only so many values"""
-    by_type: dict[str, list[str]] = {}
+def _together(timelines: Iterable[Timeline]) -> Iterator[fold.Timelines]:
+    """The timelines, as those which one statement reads: of one class of object and one state, by the names of
+    their objects, and only so many, as a database takes only so many values"""
+    names: dict[tuple[str, str], list[str]] = {}
     for timeline in timelines:
-        by_type.setdefault(timeline.subject_type, []).append(str(timeline.object_id))
-    for timeline_type, ids in by_type.items():
-        yield from ((timeline_type, some) for some in batched(ids, 10_000))
+        names.setdefault((timeline.type, timeline.state), []).append(timeline.name)
+    for of, named in names.items():
+        yield from ((*of, some) for some in batched(named, 10_000))
 
 
 def _read(
@@ -191,11 +202,11 @@ def _read(
     """The events of each of the timelines, read together. For each, they are those of each store, back store first,
     each store's in the order written"""
     layers = list(reversed(list(_layers(store))))
-    by_id = {str(timeline.object_id): timeline for timeline in timelines}
     events: dict[Timeline, list[list[Event]]] = {
-        timeline: [[] for _ in layers] for timeline in by_id.values()
+        timeline: [[] for _ in layers] for timeline in timelines
     }
-    for timeline_type, some in _together(by_id.values()):
+    for some in _together(events):
+        timeline_type, state_type, _ = some
         for at, layer in enumerate(layers):
             rows: Iterator[dict[str, Any]] = (
                 dict(zip(COLUMNS, row, strict=True))
@@ -203,11 +214,11 @@ def _read(
                     lambda table, some=some: fold.every(table, some), timeline_type
                 )
             )
-            for (timeline, _), of_event in groupby(
-                rows, key=lambda row: (row["timeline"], row["event_id"])
+            for (name, _), of_event in groupby(
+                rows, key=lambda row: (row["timeline_name"], row["event_id"])
             ):
-                event = Event._from_rows(by_id[timeline], list(of_event))
-                events[by_id[timeline]][at].append(event)
+                timeline = Timeline(timeline_type, name, state_type)
+                events[timeline][at].append(Event._from_rows(timeline, list(of_event)))
     return events
 
 
@@ -225,19 +236,27 @@ def _folded(
     then worked out here as it always was.
     """
     layers = list(reversed(list(_layers(store))))
-    by_id = {str(timeline.object_id): timeline for timeline in timelines}
     times = effective_time, entry_time
     found: dict[Timeline, tuple[Json, bool]] = {}
     # The events of the timelines that have events with a step of their own, by object_id, read when first needed
-    replayed: dict[str, dict[str, Event]] = {}
+    replayed: dict[Timeline, dict[str, Event]] = {}
 
-    def replay(timeline: str, state: Json, event_id: str) -> Json:
-        if timeline not in replayed:
-            read = _read(store, [by_id[timeline]])[by_id[timeline]]
-            replayed[timeline] = {_id(e): e for e in chain.from_iterable(read)}
-        return replayed[timeline][event_id].apply(state)
+    for some in _together(timelines):
+        timeline_type, state_type, names = some
 
-    for timeline_type, some in _together(by_id.values()):
+        def replay(
+            name: str,
+            state: Json,
+            event_id: str,
+            timeline_type: str = timeline_type,
+            state_type: str = state_type,
+        ) -> Json:
+            timeline = Timeline(timeline_type, name, state_type)
+            if timeline not in replayed:
+                read = _read(store, [timeline])[timeline]
+                replayed[timeline] = {_id(e): e for e in chain.from_iterable(read)}
+            return replayed[timeline][event_id].apply(state)
+
         heads = [
             head
             for layer in layers
@@ -245,10 +264,11 @@ def _folded(
                 lambda table, some=some: fold.heads(table, some, *times), timeline_type
             )
         ]
-        provisional = {timeline for timeline, *_, given in heads if given}
+        provisional = {name for name, *_, given in heads if given}
         if provisional:
             for timeline, known in _read(
-                store, [by_id[t] for t in provisional]
+                store,
+                [Timeline(timeline_type, name, state_type) for name in provisional],
             ).items():
                 active = _active(_as_of(known, *times), known)
                 cancelled = any(isinstance(e, Cancelled) for e in active)
@@ -262,17 +282,18 @@ def _folded(
             if action == "withdraw" and event_id not in withdrawn:
                 withdrawn.add(target)
         cancelled_ = {
-            timeline
-            for timeline, event_id, _, action, *_ in heads
+            name
+            for name, event_id, _, action, *_ in heads
             if action == "cancel" and event_id not in withdrawn
         }
-        if plain := [timeline for timeline in some if timeline not in provisional]:
+        if plain := [name for name in names if name not in provisional]:
             gone = sorted(withdrawn)
+            rest: fold.Timelines = (timeline_type, state_type, plain)
             states = fold.states(
                 [
                     layer._events(
-                        lambda table, plain=plain, gone=gone: fold.fold(
-                            table, plain, gone, *times
+                        lambda table, rest=rest, gone=gone: fold.fold(
+                            table, rest, gone, *times
                         ),
                         timeline_type,
                     )
@@ -280,11 +301,38 @@ def _folded(
                 ],
                 replay,
             )
-            for timeline in plain:
-                found[by_id[timeline]] = (
-                    states.get(timeline, {}),
-                    timeline in cancelled_,
+            for name in plain:
+                found[Timeline(timeline_type, name, state_type)] = (
+                    states.get(name, {}),
+                    name in cancelled_,
                 )
+    return found
+
+
+def _named(
+    store: PersistableStore,
+    typ: "type[Timelined]",
+    names: Sequence[str] | None = None,
+    effective_time: dt.datetime = dt.datetime.max,
+    entry_time: dt.datetime = dt.datetime.max,
+) -> dict[str, tuple[dt.datetime, dt.datetime, str, str]]:
+    """The objects of a class which have an event as of the times, by name: each with the entry time and the
+    effective time of the event last written of it, and the user and the host which wrote that. An object is not
+    stored, so this is how it is known to be.
+
+    names: those of the objects wanted, or None for every object of the class
+    """
+    timeline_type = TypeRegistry().registered_name(typ)
+    found: dict[str, tuple[dt.datetime, dt.datetime, str, str]] = {}
+    for layer in _layers(store):
+        for name, *written in layer._events(
+            lambda table: fold.latest(
+                table, timeline_type, names, effective_time, entry_time
+            ),
+            timeline_type,
+        ):
+            if name not in found or written[0] > found[name][0]:
+                found[name] = cast(Any, tuple(written))
     return found
 
 
@@ -295,7 +343,7 @@ def _text(key: Any) -> str:
 
 @dataclass(frozen=True)
 class StoredTimeline[T: Mapping[str, Any]]:
-    """One state of one subject, as held in a particular store. Get one from subject.timeline(store).
+    """One state of one object, as held in a particular store. Get one from subject.timeline(store).
 
     The state is never stored directly. It is worked out from the timeline's events, which are only ever added,
     using these methods:
@@ -311,7 +359,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
     the front store, and the events of every store in the union are read.
     """
 
-    subject: Persistable
+    subject: "Timelined"
     of: type[T]
     store: PersistableStore
 
@@ -320,16 +368,13 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
     @property
     def timeline(self) -> Timeline:
-        return Timeline(str(self.subject.object_id), self.of.__name__)
+        registered = TypeRegistry().registered_name(type(self.subject))
+        return Timeline(registered, str(self.subject.name), self.of.__name__)
 
     def _read(self) -> list[list[Event]]:
         # The events of each store, back store first, each in the order written
         timeline = self.timeline
         return _read(self.store, [timeline])[timeline]
-
-    def _valid(self, state: Json) -> T:
-        # Turns a state in JSON form back into the TypedDict, checking it on the way
-        return type_adapter(self.of).validate_json(to_json(state))
 
     def _json(self, state: T) -> Json:
         # Checks a state, or part of one, and turns it into JSON form, in which events hold it
@@ -374,7 +419,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         """
         timeline = self.timeline
         found = _folded(self.store, [timeline], effective_time, entry_time)
-        return self._valid(found[timeline][0])
+        return type_adapter(self.of).validate_python(found[timeline][0])
 
     def cancelled(
         self,
@@ -393,7 +438,7 @@ class StoredTimeline[T: Mapping[str, Any]]:
         provisional: bool = False,
         effective_time: dt.datetime = dt.datetime.max,
     ) -> Created:
-        """Sets the whole state. Also writes the subject, if the store does not have it yet.
+        """Sets the whole state.
 
         restate: pass True to replace the state of a timeline that already exists. Without it that is an error.
         provisional: see Event.provisional.
@@ -401,8 +446,8 @@ class StoredTimeline[T: Mapping[str, Any]]:
         leaves the event out. It does not change the order events are applied in, which is always the order they
         were written in. The other methods that write an event take it too.
         """
-        said = {"state": state, "provisional": provisional}
-        return self._write(Created, effective_time, restate, **said)
+        created = Created(state=dict(state), provisional=provisional)
+        return self._write(created, effective_time, restate)
 
     def amend(
         self,
@@ -416,8 +461,8 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
         overlay: see Amended.overlay.
         """
-        said = {"state": state, "overlay": overlay, "provisional": provisional}
-        return self._write(Amended, effective_time, **said)
+        amended = Amended(state=dict(state), overlay=overlay, provisional=provisional)
+        return self._write(amended, effective_time)
 
     def remove(
         self,
@@ -429,11 +474,10 @@ class StoredTimeline[T: Mapping[str, Any]]:
         ("holidays", date(2022, 9, 19))"""
         if not (paths and all(paths)):
             raise ValueError("Nothing to remove")
-        said = {
-            "paths": tuple(tuple(map(_text, p)) for p in paths),
-            "provisional": provisional,
-        }
-        return self._write(Removed, effective_time, **said)
+        removed = Removed(
+            paths=tuple(tuple(map(_text, p)) for p in paths), provisional=provisional
+        )
+        return self._write(removed, effective_time)
 
     def delete(
         self, event: Event, *, effective_time: dt.datetime = dt.datetime.max
@@ -442,87 +486,80 @@ class StoredTimeline[T: Mapping[str, Any]]:
 
         Prefer this to amending back when a change was a mistake: the history then shows what really happened.
         """
-        return self._write(Deleted, effective_time, deletes=_id(event))
+        return self._write(Deleted(deletes=_id(event)), effective_time)
 
     def cancel(self, *, effective_time: dt.datetime = dt.datetime.max) -> Cancelled:
         """Marks the timeline as cancelled. After this, the only change allowed is deleting the cancellation."""
-        return self._write(Cancelled, effective_time)
+        return self._write(Cancelled(), effective_time)
 
     def add[E: Event](
-        self,
-        kind: type[E],
-        *,
-        effective_time: dt.datetime = dt.datetime.max,
-        **said: Any,
+        self, event: E, *, effective_time: dt.datetime = dt.datetime.max
     ) -> E:
         """Writes an event of a class of your own: a subclass of Event, or of one of the events above. Register
         the class with the TypeRegistry first, as for any class that is stored.
 
-        said: the event's own fields. A field named state is checked as a state is, as for create and amend.
+        event: the event, made with its own fields alone, e.g. add(Upsized(by=0.1)). A field named state is
+        checked as a state is, as for create and amend.
+
+        Returns the event as it was written, which now has its timeline and its number.
         """
-        return self._write(kind, effective_time, **said)
+        return self._write(event, effective_time)
 
     def _write[E: Event](
-        self,
-        kind: type[E],
-        effective_time: dt.datetime,
-        restate: bool = False,
-        **said: Any,
+        self, event: E, effective_time: dt.datetime, restate: bool = False
     ) -> E:
-        # Checks that an event of this kind is allowed, then writes it. `said` holds the event's own fields
+        # Checks that the event is allowed, then writes it with its timeline and its number filled in
+        if event.number:
+            raise ValueError(
+                f"The event has already been written, as number {event.number}"
+            )
         layers = self._read()
         known, active = list(chain.from_iterable(layers)), _active(layers)
         before = _state(active)
         created = any(isinstance(e, Created) for e in active)
         cancel = next((_id(e) for e in active if isinstance(e, Cancelled)), None)
 
-        if cancel and said.get("deletes") != cancel:
+        if cancel and not (isinstance(event, Deleted) and event.deletes == cancel):
             raise ValueError(f"{self} is cancelled")
-        if issubclass(kind, Created):
+        if isinstance(event, Created):
             if created and not restate:
                 raise ValueError(
                     f"{self} has already been created: pass restate=True to replace it"
                 )
-        elif not issubclass(kind, Deleted) and not created:
+        elif not isinstance(event, Deleted) and not created:
             raise ValueError(f"{self} has not been created")
-        if issubclass(kind, Deleted) and said["deletes"] not in (
+        if isinstance(event, Deleted) and event.deletes not in (
             set(map(_id, known)) - _deleted(layers)
         ):
             raise ValueError(
                 f"The event is not part of {self}, or has already been deleted"
             )
-        if issubclass(kind, Removed) and (
-            missing := [p for p in said["paths"] if not _holds(before, p)]
+        if isinstance(event, Removed) and (
+            missing := [p for p in event.paths if not _holds(before, p)]
         ):
             raise ValueError(f"{self} has no {', '.join('.'.join(p) for p in missing)}")
-        if "state" in said:
-            said["state"] = self._json(said["state"])
-            if issubclass(kind, Amended) and said.get("overlay", True):
-                said["state"] = _merging(said["state"], before)
 
-        event = kind(
-            timeline=self.timeline,
-            number=max((e.number for e in known), default=0) + 1,
-            seen=tuple(_id(layer[-1]) for layer in layers[:-1] if layer),
-            **said,
-        )
+        placed: dict[str, Any] = {
+            "timeline": self.timeline,
+            "number": max((e.number for e in known), default=0) + 1,
+            "seen": tuple(_id(layer[-1]) for layer in layers[:-1] if layer),
+        }
+        if (state := getattr(event, "state", None)) is not None:
+            # Checked, and put in JSON form, in which events hold it
+            state = self._json(state)
+            if isinstance(event, Amended) and event.overlay:
+                state = _without_empty_dicts(state)
+            placed["state"] = state
+        event = replace(event, **placed)
         # Check that the state is still valid with this event added, e.g. it has not lost a required key
-        self._valid(_state(_active([*layers[:-1], [*layers[-1], event]])))
-
-        # The timeline is rewritten along with the event. We give it the entry time of the version we read (or
-        # _NEVER if there was none), so the store refuses the write if someone else has added an event since
-        front = next(_layers(self.store))
-        timeline = replace(self.timeline, last=_id(event))
-        read = front.read([timeline.object_id]).get(timeline.object_id)
-        timeline._set_object_entry_time((read and read.object_entry_time) or _NEVER)
-        written = replace(event, timeline=timeline)
-
-        # With the subject, if this creates it: in one write, so that neither is persisted without the other
-        new = issubclass(kind, Created) and not self.store.read(
-            [self.subject.object_id]
+        type_adapter(self.of).validate_python(
+            _state(_active([*layers[:-1], [*layers[-1], event]]))
         )
-        self.store.write([*([self.subject] if new else []), written], effective_time)
-        return cast(E, written)
+
+        # A store refuses a second event of a number in a timeline, which is what stops two writers adding events
+        # at the same time: the second raises a WriteConflictError
+        self.store.write([event], effective_time)
+        return event
 
 
 @dataclass(frozen=True)
@@ -557,9 +594,10 @@ class _Timeline:
         return self if subject is None else _Timelines(subject)
 
 
-class Timelined[S: Mapping[str, Any], *More](Identifiable, abstract=True):
-    """Base class for a persistable object whose state is built up from events. It is an Identifiable, so give it
-    id fields.
+@dataclass(frozen=True)
+class Timelined[S: Mapping[str, Any], *More](Referent):
+    """Base class for an object whose state is built up from events. The object itself is only a name, which its
+    events are found by. It is not stored, and is not a Persistable: everything known of it is in its events.
 
     Declare each kind of state as a TypedDict and list them in the class definition. Use total=False, so that a
     change to part of the state can be written as the same type:
@@ -567,21 +605,40 @@ class Timelined[S: Mapping[str, Any], *More](Identifiable, abstract=True):
     class CalendarState(TypedDict, total=False):
         holidays: dict[dt.date, str]
 
-    @dataclass(frozen=True)
-    class Calendar(Timelined[CalendarState]):
-        name: IdField[str]
+    class Calendar(Timelined[CalendarState]): ...
 
-    xlon = Calendar(name="XLON")
+    xlon = Calendar("XLON")
     holidays = xlon.timeline(store)
     holidays.create({"holidays": {dt.date(2022, 12, 26): "Boxing Day"}})
     holidays.state()
 
-    The object itself only identifies what the events belong to. An object with several states has a timeline for
-    each: timeline(store) is the first one's, and timeline[PositionState](store) picks another.
+    An object with several states has a timeline for each: timeline(store) is the first one's, and
+    timeline[PositionState](store) picks another.
 
-    class Deal(Timelined[DealState, PositionState]):
-        deal_id: IdField[str]
+    class Deal(Timelined[DealState, PositionState]): ...
+
+    It is a Referent, so another object may hold a Reference to one. What is stored of the reference is the object's
+    id, e.g. Calendar/XLON, and the object is made again from it.
     """
+
+    name: str | UUID
+    """What the object is known by, among those of its class. A subclass may declare it as one or the other, e.g.
+    name: UUID, and an object made again from an id then has a name of that type"""
+
+    def __post_init__(self):
+        if "/" in str(self.name):
+            # An id is its class's registered name, a "/" and the name, and is read back by its last "/"
+            raise ValueError(f'{self.name!r} has a "/", which a name cannot')
+
+    @property
+    def object_id(self) -> PersistableId:
+        """Its class's registered name and its name: the name as it is, not a hash of it, as a Persistable's is"""
+        return PersistableId(str(self.name), typ=type(self))
+
+    @classmethod
+    def _of_id(cls, object_id: PersistableId) -> Self:
+        # The object which has an id
+        return type_adapter(cls).validate_python({"name": object_id.name})
 
     timeline = _Timeline()
 

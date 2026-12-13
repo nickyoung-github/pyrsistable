@@ -109,7 +109,25 @@ def _holds_set(shaped: Any) -> bool:
     return isinstance(shaped, list | tuple) and any(_holds_set(v) for v in shaped)
 
 
-class Persistable:
+class Referent:
+    """What a Reference may be to: an object which has an id. What holds the reference stores that id.
+
+    A Persistable is one, and is itself stored: reading what refers to it loads it by its id. One which is not a
+    Persistable, as a Timelined is not, is not stored. Its id says all there is to it, and it is made again from
+    the id by its class's _of_id.
+    """
+
+    @property
+    def object_id(self) -> PersistableId:
+        raise NotImplementedError
+
+    @classmethod
+    def _of_id(cls, object_id: PersistableId) -> Self:
+        """The object which has an id, of a class whose objects are not stored"""
+        raise NotImplementedError
+
+
+class Persistable(Referent):
     # Not annotated, so that they are not fields
     __object_entry_time = None
     __object_effective_time = None

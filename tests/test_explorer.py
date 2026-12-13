@@ -100,9 +100,7 @@ class BCalendarState(TypedDict, total=False):
     name: str
 
 
-@dataclass(frozen=True)
-class BCalendar(Timelined[BCalendarState]):
-    name: IdField[str]
+class BCalendar(Timelined[BCalendarState]): ...
 
 
 class BRenamed(Amended):
@@ -416,7 +414,9 @@ def test_timelined_objects_show_their_states(explorer, store):
     timeline = calendar.timeline(store)
     amended = timeline.amend({"holidays": {CHRISTMAS: "Christmas Day"}, "name": "A"})
     removed = timeline.remove(("holidays", CHRISTMAS))
-    BCalendar(name="XNYS").timeline(store).create({"name": "B"})
+    # One which has events in both stores of the union
+    BCalendar("XNYS").timeline(store.layers[-1]).create({})
+    newest = BCalendar("XNYS").timeline(store).amend({"name": "B"})
     object_id = str(calendar.object_id)
 
     state = {"holidays": {"2022-12-26": "Boxing Day"}, "name": "A"}
@@ -432,9 +432,30 @@ def test_timelined_objects_show_their_states(explorer, store):
     )
     assert names(explorer.objects("BCalendar", by_state)) == ["XNYS"]
 
+    # The calendars are not stored. They are those which have events, each with the time and the writer of its last
+    assert object_id == "BCalendar/XLON"
+    assert [row.object_id for row in page.rows] == ["BCalendar/XLON", "BCalendar/XNYS"]
+    assert page.rows[0].version.entry_time == removed.object_entry_time
+    assert page.rows[0].version.user and not page.rows[0].version.deleted
+    assert page.rows[1].version.entry_time == newest.object_entry_time
+
     read = explorer.read(object_id)
     assert read.timelines == ("BCalendarState",)
     assert read.values == {"name": "XLON", "BCalendarState": state}
+    assert read.version == page.rows[0].version
+    # As of before it had any, there is no such calendar
+    earliest = AsOf(entry_time=dt.datetime(2000, 1, 1, tzinfo=dt.UTC))
+    assert explorer.objects("BCalendar", Query(as_of=earliest)).rows == ()
+    for unknown in (object_id, "BCalendar/Nowhere"):
+        with pytest.raises(LookupError, match="There is no object"):
+            explorer.read(unknown, earliest)
+    # It has no versions of its own: what has changed is in its timeline
+    (only,) = explorer.history(object_id)
+    assert (only.values, only.changed, only.version) == (
+        {"name": "XLON"},
+        (),
+        read.version,
+    )
 
     found = explorer.timeline(object_id, "BCalendarState")
     assert (found.object_id, found.of, found.state, found.cancelled) == (
@@ -485,8 +506,8 @@ def test_kinds_of_events_of_our_own(explorer, store):
     """One made from an event of the library's is shown as that. Any other is custom"""
     timeline = BCalendar(name="XKRX").timeline(store)
     timeline.create({"name": "Korea"})
-    timeline.add(BRenamed, state={"name": "Korea Exchange"})
-    timeline.add(BMarked, mark="Checked")
+    timeline.add(BRenamed(state={"name": "Korea Exchange"}))
+    timeline.add(BMarked(mark="Checked"))
     found = explorer.timeline(str(BCalendar(name="XKRX").object_id), "BCalendarState")
     assert [e.kind for e in found.events] == [
         EventKind.CREATED,
@@ -524,15 +545,15 @@ def test_events_are_read_together(explorer, store, monkeypatch):
         asked.clear()
         return found
 
-    # Each store is asked twice for the calendars of a page, however many they are: for the events which decide
-    # which others count, then for the states
+    # Each store is asked three times for the calendars of a page, however many they are: for which there are, for
+    # the events which decide which others count, then for the states
     assert len(explorer.objects("BCalendar").rows) == listed
-    assert of_events() == 2 * len(store.layers)
+    assert of_events() == 3 * len(store.layers)
     explorer.read(str(BCalendar(name="XNYS").object_id))
-    assert of_events() == 2 * len(store.layers)
-    # And once for the events of a timeline
+    assert of_events() == 3 * len(store.layers)
+    # And twice for a timeline: for whether there is such a calendar, then for the events
     explorer.timeline(str(BCalendar(name="XNYS").object_id), "BCalendarState")
-    assert of_events() == len(store.layers)
+    assert of_events() == 2 * len(store.layers)
 
 
 def test_a_store_which_does_not_give_its_records(explorer):
