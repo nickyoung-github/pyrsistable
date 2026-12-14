@@ -922,7 +922,8 @@ store.compact()  # e.g. nightly
 - A table may be registered with another engine, and written to by it, as long as it uses no such feature. This was
   tested with Databricks, as an external table of Unity Catalog. Its `OPTIMIZE`, `DELETE` and `UPDATE` left tables
   that were read and written to here as before. Databricks writes times without their zone, and they are read as
-  UTC
+  UTC. The table of events was tested too: Databricks read it, worked out states from it with the statements a
+  store uses, and added an event to it, which a store and a `UnionStore` then read in its place
 
 ## Where it has been tested
 
@@ -935,7 +936,7 @@ store.compact()  # e.g. nightly
 | | OneDrive, business and personal | The measurements of Performance, by hand, at a `sharepoint://` address |
 | `DeltaStore` | A local disk, on Linux and Windows | Every test, on each change |
 | | S3 | The tests which every store shares, by hand |
-| | Databricks | Tables registered as external tables of Unity Catalog, and written to by it, by hand |
+| | Databricks | Tables, and the table of events, registered as external tables of Unity Catalog, and written to by it, by hand |
 | `SQLStore` | SQLite | Every test, on each change |
 | | PostgreSQL 16 | Every test of `SQLStore`, and the measurements of Performance, by hand |
 
