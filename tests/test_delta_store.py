@@ -5,8 +5,10 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 from uuid import UUID
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from deltalake import DeltaTable
@@ -24,6 +26,7 @@ from pyrsistable import (
 )
 from pyrsistable import delta_store as module
 from pyrsistable.delta_store import DeltaStore
+from pyrsistable.events import Timelined
 from pyrsistable.query import select
 
 
@@ -195,6 +198,62 @@ def test_times_without_a_zone_are_of_utc(make_store, tmp_path, monkeypatch):
         read.next = Node(name="b")
         read.write(store)
         assert Node.read(make_store(), name="a") == read
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+class ZonedState(TypedDict, total=False):
+    name: str
+
+
+class Zoned(Timelined[ZonedState]): ...
+
+
+registry.register("Zoned", Zoned)
+
+
+def test_event_times_without_a_zone_are_of_utc(make_store, tmp_path, monkeypatch):
+    """As Databricks writes the events it adds to the table"""
+    if sys.platform == "win32":
+        pytest.skip("No way to set the time zone")
+    first = dt.datetime.now(dt.UTC)
+    timeline = Zoned("a").timeline(make_store())
+    timeline.create({"name": "a"})
+    timeline.amend({"name": "b"})
+
+    # Its files merged as Spark merges them: its times as INT96, which has no zone
+    table = DeltaTable(str(tmp_path / "_events"))
+    rows = pa.concat_tables(
+        pq.read_table(uri.removeprefix("file://")) for uri in table.file_uris()
+    )
+    file = tmp_path / "_events" / "timeline_type=Zoned" / "spark.parquet"
+    pq.write_table(rows, file, use_deprecated_int96_timestamps=True)
+    stat = file.stat()
+    added = AddAction(
+        "timeline_type=Zoned/spark.parquet",
+        stat.st_size,
+        {"timeline_type": "Zoned"},
+        int(stat.st_mtime * 1000),
+        False,
+        "{}",
+    )
+    table.create_write_transaction(
+        [added], "overwrite", table.schema(), partition_by=["timeline_type"]
+    )
+    assert pq.read_schema(file).field("_entry_time").type.tz is None
+
+    # Wherever this is: they are not read as of its zone
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+    time.tzset()
+    try:
+        timeline = Zoned("a").timeline(make_store())
+        times = [e.object_entry_time for e in timeline.events()]
+        assert all(t and first < t < dt.datetime.now(dt.UTC) for t in times)
+        assert timeline.state(entry_time=first) == {}
+        # Nor compared as if they were, when an event is added
+        timeline.amend({"name": "c"})
+        assert timeline.state() == {"name": "c"}
     finally:
         monkeypatch.undo()
         time.tzset()

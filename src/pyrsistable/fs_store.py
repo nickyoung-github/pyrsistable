@@ -576,7 +576,18 @@ class FSStore(PersistableStoreBase):
             read = sa.func.read_json(
                 source, sa.text("format = 'array'"), sa.text(f"columns = {{{types}}}")
             )
-        sql, params = duckdb_sql(query(read.table_valued(*columns).alias("events")))  # pyright: ignore[reportArgumentType]
+        held = read.table_valued(*columns)
+        # Times with their zone, as UTC: in a file written by Spark (e.g. by Databricks) they have none, and duckdb
+        # then reads every file's times without one
+        events = sa.select(
+            *(
+                sa.cast(c, c.type).label(c.name)
+                if isinstance(c.type, sa.TIMESTAMP)
+                else c
+                for c in held.columns
+            )
+        ).subquery("events")
+        sql, params = duckdb_sql(query(events))  # pyright: ignore[reportArgumentType]
         try:
             with self._cursor() as conn:
                 found = conn.sql(sql, params=params).to_arrow_table()
