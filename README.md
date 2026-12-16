@@ -665,6 +665,16 @@ Make the event with its own fields alone. `add` returns it as it was written, wi
 Wherever what an event does can be said as values set and removed, say it with the library's events or with
 `effects()`, so that the store does the work.
 
+#### Changing a state
+A state's `TypedDict` may change as a type may (see [Schema evolution](#schema-evolution)): keys may be added if they
+are not required, but not removed, renamed or given another type. A store checks a state on its first write of it,
+against the latest version of it written to any store of a union, and raises an `IncompatibleSchemaError` if it is
+incompatible. A version that has been written before is an earlier version, not one with keys removed: it may still
+write, and `state()` warns of the keys it lacks and leaves them out.
+
+A key whose type Arrow has no type for, e.g. `int | str`, is compared by how its type is written, so any change to
+that is incompatible. A change within a `TypedDict` that holds such a key is not seen.
+
 #### How events are stored
 Events are not stored as other objects are. Every event of every class goes into one table of events in each store,
 named `_events`: a table in `SQLStore`, a folder of files in `FSStore`, a Delta table in `DeltaStore`. An event is
@@ -676,6 +686,10 @@ Each row names the timeline its event belongs to, by three things: the registere
 `timeline_type`, e.g. `Calendar`, the object's name as `timeline_name`, e.g. `XLON`, and the name of the state's
 `TypedDict` as `state_type`. Nothing else is stored of a timeline or of its object. `FSStore` and `DeltaStore` keep
 the events of each class apart, e.g. in `_events/timeline_type=Calendar`, and read only the class asked for.
+
+The first row of each event also holds, as `state_schema`, a hash of the Arrow schema of its state's `TypedDict`. The
+first event written under a version of the `TypedDict` has one more row, holding the schema itself, which is what a
+later version is checked against (see [Changing a state](#changing-a-state)).
 
 The store works out a state from those rows, by keeping the last row of each value. So `state()` reads the state,
 not the events. In a `UnionStore`, another store's events may come between those of one store, so no store can work
@@ -730,14 +744,19 @@ removed:
 - It may write, but not over a version that holds fields it lacks, as they would be lost. That raises an
   `IncompatibleSchemaError` too
 
-`FSStore` makes these checks on its first write of a type. It records each schema a type is written with as a
-`.jsonschema` file, named like the data files, in the type's directory. If the type's JSON schema is the latest one
-recorded, or one recorded earlier, there is nothing to check. Otherwise the store:
+`FSStore` makes these checks on its first write of a type. It records each schema a type is written with in a file
+named like the data files, in the type's directory: its Arrow schema as a `.parquetschema` file for Parquet, and its
+JSON schema as a `.jsonschema` file for JSON. If the type's schema is the latest one recorded, or one recorded
+earlier, there is nothing to check. Otherwise the store:
 
 - Reads, with the type, the latest object written under each recorded schema, and the latest written before any
   schema was recorded
 - For Parquet, compares the type's schema with that of each persisted file
 - Raises an `IncompatibleSchemaError` if any of these is incompatible, and otherwise records the new schema
+
+For Parquet, a change which leaves the type's records as they were, e.g. to a docstring or to a constraint such as
+`Field(ge=0)`, is not a new schema. For JSON it is, which does no harm: the check finds nothing, and the schema is
+recorded again.
 
 As the check reads one object per schema, it may miss an incompatibility in a field that happens to be empty (e.g.
 `None`) in that object. For JSON, which has no file schema to compare, it may also miss a removed field. Validation

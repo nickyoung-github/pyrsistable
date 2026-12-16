@@ -5,9 +5,12 @@ fold."""
 
 import datetime as dt
 import json
+import warnings
+from base64 import b64decode, b64encode
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, make_dataclass, replace
 from functools import cache, partial, reduce
+from hashlib import sha256
 from itertools import batched, chain, groupby
 from types import get_original_bases
 from typing import (
@@ -21,11 +24,14 @@ from typing import (
     overload,
 )
 from uuid import UUID
+from weakref import WeakKeyDictionary
 
+import pyarrow as pa
 from pydantic import BeforeValidator, ConfigDict
 from pydantic_core import to_json
 
 from . import fold
+from .arrow import ArrowConverter, UnsupportedTypeError, _differences, typed_dict_fields
 from .event import (
     COLUMNS,
     Amended,
@@ -41,8 +47,8 @@ from .event import (
 )
 from .persistable import Referent
 from .persistable_id import PersistableId
-from .persistable_store import PersistableStore
-from .persistable_store_base import PersistableStoreBase
+from .persistable_store import IncompatibleSchemaError, PersistableStore
+from .persistable_store_base import PersistableStoreBase, _lost
 from .type_registry import TypeRegistry
 from .typed_cache import type_adapter
 from .union_store import UnionStore
@@ -171,6 +177,78 @@ def _layers(store: PersistableStore) -> Iterator[PersistableStoreBase]:
             yield from _layers(layer)
     else:
         yield cast(PersistableStoreBase, store)
+
+
+# Arrow types for the schemas of states. One for every store, so the schemas of the stores of a union compare
+_STATE_TYPES = ArrowConverter()
+
+
+@cache
+def _state_schema(of: Any) -> tuple[str, pa.Schema]:
+    """The Arrow schema of a state's TypedDict, as recorded (see event), with its hash. A key of a type which Arrow has
+    no type for is recorded as one naming its Python type, so that changing it is still a change"""
+    fields = []
+    for name, hint in (typed_dict_fields(of) or {}).items():
+        try:
+            arrow_type = _STATE_TYPES.arrow_type(hint)
+        except UnsupportedTypeError:
+            arrow_type = pa.opaque(pa.null(), str(hint), "python")
+        fields.append(pa.field(name, arrow_type))
+    schema = pa.schema(fields)
+    return _schema_hash(_recorded_form(schema)), schema
+
+
+def _recorded_form(schema: pa.Schema) -> str:
+    return b64encode(schema.serialize().to_pybytes()).decode()
+
+
+def _schema_hash(recorded: str) -> str:
+    return sha256(recorded.encode()).hexdigest()[:16]
+
+
+# The schemas of states, by their hashes, which each store is known to hold
+_known_schemas: WeakKeyDictionary[PersistableStoreBase, set[tuple[str, str, str]]] = (
+    WeakKeyDictionary()
+)
+
+
+def _check_schema(
+    store: PersistableStore, timeline: Timeline, of: Any
+) -> tuple[str, str | None]:
+    """The hash of the schema of a state, and the schema if the store written to is yet to record it.
+
+    A version of the state recorded in any store, whether the latest or an earlier one, may write. A new one is
+    checked against the latest recorded in any store of a union, as a new version of an ordinary type is: it may add
+    keys, which must not be required, but not remove any or change their types.
+    """
+    hashed, schema = _state_schema(of)
+    layers = list(_layers(store))
+    if (timeline.type, timeline.state, hashed) in _known_schemas.get(layers[0], ()):
+        return hashed, None
+    recorded = [
+        {
+            _schema_hash(value): (entry_time, value)
+            for value, entry_time in layer._events(
+                lambda table: fold.schemas(table, timeline.type, timeline.state),
+                timeline.type,
+            )
+        }
+        for layer in layers
+    ]
+    every = {h: held for of_layer in recorded for h, held in of_layer.items()}
+    if every and hashed not in every:
+        latest = pa.ipc.read_schema(pa.BufferReader(b64decode(max(every.values())[1])))
+        problems = [
+            f"{'.'.join(path)} {'has been removed' if change is None else f'is {change}'}"
+            for path, change in _differences(pa.struct(schema), pa.struct(latest))
+        ] + [
+            f"{k} is new, so it must be NotRequired"
+            for k in of.__required_keys__
+            if k not in latest.names
+        ]
+        if problems:
+            raise IncompatibleSchemaError(f"{of.__qualname__}: {'; '.join(problems)}")
+    return hashed, None if hashed in recorded[0] else _recorded_form(schema)
 
 
 def _together(timelines: Iterable[Timeline]) -> Iterator[fold.Timelines]:
@@ -415,8 +493,18 @@ class StoredTimeline[T: Mapping[str, Any]]:
         It is worked out by the store, from the rows it holds for the events, so the events themselves are not read.
         """
         timeline = self.timeline
-        found = _folded(self.store, [timeline], effective_time, entry_time)
-        return type_adapter(self.of).validate_python(found[timeline][0])
+        found = _folded(self.store, [timeline], effective_time, entry_time)[timeline][0]
+        adapter = type_adapter(self.of)
+        state = adapter.validate_python(found)
+        # E.g. as written by a later version of the TypedDict
+        if lost := list(
+            dict.fromkeys(_lost(found, adapter.dump_python(state, mode="json")))
+        ):
+            warnings.warn(
+                f"Ignoring {', '.join(lost)}, which {self.of.__qualname__} lacks",
+                stacklevel=2,
+            )
+        return state
 
     def cancelled(
         self,
@@ -552,9 +640,15 @@ class StoredTimeline[T: Mapping[str, Any]]:
             "_after",
             max(filter(None, (e.object_entry_time for e in known)), default=None),
         )
+        state_schema, schema = _check_schema(self.store, self.timeline, self.of)
+        object.__setattr__(event, "_state_schema", state_schema)
+        object.__setattr__(event, "_schema", schema)
         # A store refuses a second event of a number in a timeline, which is what stops two writers adding events
         # to it at the same time: the second raises a WriteConflictError
         self.store.write([event], effective_time)
+        _known_schemas.setdefault(next(_layers(self.store)), set()).add(
+            (self.timeline.type, self.timeline.state, state_schema)
+        )
         return event
 
 

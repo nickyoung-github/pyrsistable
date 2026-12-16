@@ -132,6 +132,16 @@ def latest(
     return sa.select(*list(events.c)[:5]).where(events.c.place == 1)
 
 
+def schemas(table: sa.FromClause, timeline_type: str, state_type: str) -> sa.Select:
+    """The schemas recorded of a state, with their entry times: see Event"""
+    c = table.c
+    return sa.select(c.value, c._entry_time).where(
+        c.timeline_type == timeline_type,
+        c.state_type == state_type,
+        c.action == "schema",
+    )
+
+
 def heads(table: sa.FromClause, timelines: Timelines, *times: dt.datetime) -> sa.Select:
     """The events which decide which others count, as of the times, and those with a step of their own: those which
     withdraw another, cancel their timeline or need Python. Each as its timeline's name, object_id, number, entry

@@ -167,7 +167,10 @@ registry.register(Host.__name__, Host)
 
 
 def schema_files(tmp_path) -> list:
-    return sorted(tmp_path.rglob("*.jsonschema"))
+    """The files which record the versions of types' schemas, of either format"""
+    return sorted(
+        p for p in tmp_path.rglob("*") if p.suffix in (".jsonschema", ".parquetschema")
+    )
 
 
 def test_unrecorded_schema_is_checked(store, redefine, tmp_path):
@@ -227,6 +230,27 @@ def test_schema_recorded_on_change(store, redefine, tmp_path):
     assert len(schema_files(tmp_path)) == 2
 
 
+@dataclass
+class Documented(Identifiable):
+    """EvolvingBefore with a docstring: its JSON schema differs, its Arrow schema does not"""
+
+    name: IdField[str]
+
+
+def test_schema_version_of_each_format(store, redefine, tmp_path):
+    """Of the Arrow schema in Parquet, and of the JSON schema in JSON"""
+    EvolvingBefore(name="a").write(store)
+    redefine(EvolvingBefore, Documented)
+    Documented(name="b").write(
+        FSStore(f"file://{tmp_path}", record_format=store.record_format)
+    )
+    parquet = store.record_format is RecordFormat.Parquet
+    assert len(schema_files(tmp_path)) == (1 if parquet else 2)
+    assert {p.suffix for p in schema_files(tmp_path)} == {
+        ".parquetschema" if parquet else ".jsonschema"
+    }
+
+
 def test_parquet_custom_type(tmp_path):
     url = f"file://{tmp_path}"
     with pytest.raises(UnsupportedTypeError, match="IPv4Address"):
@@ -242,7 +266,11 @@ def test_parquet_custom_type(tmp_path):
 
 def data_files(directory: Path) -> list[Path]:
     """The files of a type's records: not those of its schemas"""
-    return sorted(p for p in directory.iterdir() if p.suffix != ".jsonschema")
+    return sorted(
+        p
+        for p in directory.iterdir()
+        if p.suffix not in (".jsonschema", ".parquetschema")
+    )
 
 
 def test_compact_merges_the_files_of_a_type(store, tmp_path):

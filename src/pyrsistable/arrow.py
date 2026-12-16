@@ -14,7 +14,7 @@ Those added most recently take precedence, including over the built-in handling.
 """
 
 import datetime as dt
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import fields, is_dataclass
 from decimal import Decimal
@@ -84,6 +84,33 @@ def typed_dict_fields(typ: type) -> Mapping[str, Any] | None:
         else hint
         for name, hint in get_type_hints(typ, include_extras=True).items()
     }
+
+
+def _differences(
+    arrow_type: pa.DataType, file_type: pa.DataType, path: tuple[str, ...] = ()
+) -> Iterator[tuple[tuple[str, ...], str | None]]:
+    # (path, type change) of the fields removed (None), or whose types have changed. Added fields are compatible: their
+    # defaults apply on reading
+    if arrow_type == file_type:
+        return
+    if pa.types.is_struct(arrow_type) and pa.types.is_struct(file_type):
+        fields = {f.name: f.type for f in arrow_type}
+        for f in file_type:
+            if f.name in fields:
+                yield from _differences(fields[f.name], f.type, (*path, f.name))
+            else:
+                yield (*path, f.name), None
+    elif pa.types.is_map(arrow_type) and pa.types.is_map(file_type):
+        yield from _differences(arrow_type.key_type, file_type.key_type, (*path, "key"))
+        yield from _differences(
+            arrow_type.item_type, file_type.item_type, (*path, "value")
+        )
+    elif pa.types.is_list(arrow_type) and pa.types.is_list(file_type):
+        yield from _differences(
+            arrow_type.value_type, file_type.value_type, (*path, "item")
+        )
+    else:
+        yield path, f"{arrow_type}, but {file_type} when persisted"
 
 
 class ArrowConverter:

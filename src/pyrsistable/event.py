@@ -8,6 +8,10 @@ Each row names the timeline its event belongs to, by three things (see Timeline)
 "Calendar", the object's name, e.g. "XLON", and the state, e.g. "CalendarState". Nothing else is stored of a timeline or
 of its object: they are known only by their events. A store may keep the events of each class apart, so that reading
 those of one class does not touch the rest.
+
+The first row of each event also holds, as state_schema, a hash of the Arrow schema of its state's TypedDict. The first
+event written under a version of that TypedDict has one more row, of the action "schema", holding the schema itself:
+which is what a later version is checked against (see events).
 """
 
 import datetime as dt
@@ -45,6 +49,7 @@ COLUMNS = (
     "value",
     "target",
     "fields",
+    "state_schema",
     "_effective_time",
     "_entry_time",
     "_host",
@@ -167,6 +172,10 @@ class Event(Persistable):
     # Of an event about to be written: the latest entry time of the events its writer could see. The store gives it
     # a later one
     _after: ClassVar[dt.datetime | None] = None
+    # Of an event about to be written: the hash of the schema of its state's TypedDict, and the schema itself if its
+    # store is yet to record it (see events)
+    _state_schema: ClassVar[str | None] = None
+    _schema: ClassVar[str | None] = None
 
     def __init_subclass__(cls, **kwargs: Any):
         super().__init_subclass__(**kwargs)
@@ -227,6 +236,7 @@ class Event(Persistable):
                 "action": "replay" if replayed else self._ACTION,
                 "target": self._target(),
                 "fields": to_json(own).decode(),
+                "state_schema": self._state_schema,
             }
         ]
         for action, path, value in self.effects():
@@ -241,6 +251,9 @@ class Event(Persistable):
                     "value": to_json(value).decode() if action == "set" else None,
                 }
             )
+        if self._schema:
+            # Recorded with the first event written under it
+            rows.append({"action": "schema", "value": self._schema})
         return [
             {**dict.fromkeys(COLUMNS), **common, "row": i, **row}
             for i, row in enumerate(rows)
