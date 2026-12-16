@@ -2,7 +2,7 @@ import datetime as dt
 import os
 import warnings
 from base64 import b64decode
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from enum import Enum, auto
 from functools import wraps
@@ -26,6 +26,7 @@ from . import sharepoint
 from .arrow import (
     ArrowConverter,
     UnsupportedTypeError,
+    _differences,
     holds_tuples,
     python_value,
     python_values,
@@ -96,7 +97,6 @@ def persistable_arrow_converter() -> ArrowConverter:
 
 
 _ARROW_CONVERTER = persistable_arrow_converter()
-_SCHEMA_SUFFIX = ".jsonschema"
 # Files of at least this many bytes are left as they are by compact: which would otherwise write all of a type's
 # again, each time
 _COMPACTED = 1 << 28
@@ -209,33 +209,6 @@ def _drop_absent(value: Any, arrow_type: pa.DataType, file_type: pa.DataType) ->
     return [_drop_absent(v, arrow_type.value_type, file_type.value_type) for v in value]
 
 
-def _differences(
-    arrow_type: pa.DataType, file_type: pa.DataType, path: tuple[str, ...] = ()
-) -> Iterator[tuple[tuple[str, ...], str | None]]:
-    # (path, type change) of the fields removed (None), or whose types have changed. Added fields are compatible: their
-    # defaults apply on reading
-    if arrow_type == file_type:
-        return
-    if pa.types.is_struct(arrow_type) and pa.types.is_struct(file_type):
-        fields = {f.name: f.type for f in arrow_type}
-        for f in file_type:
-            if f.name in fields:
-                yield from _differences(fields[f.name], f.type, (*path, f.name))
-            else:
-                yield (*path, f.name), None
-    elif pa.types.is_map(arrow_type) and pa.types.is_map(file_type):
-        yield from _differences(arrow_type.key_type, file_type.key_type, (*path, "key"))
-        yield from _differences(
-            arrow_type.item_type, file_type.item_type, (*path, "value")
-        )
-    elif pa.types.is_list(arrow_type) and pa.types.is_list(file_type):
-        yield from _differences(
-            arrow_type.value_type, file_type.value_type, (*path, "item")
-        )
-    else:
-        yield path, f"{arrow_type}, but {file_type} when persisted"
-
-
 def _members(hint: Any, metadata: tuple[Any, ...]) -> dict[str, Any] | None:
     # The members of a DiscriminatedUnion, by their tags: None of any other hint, with its Annotated metadata
     if not any(isinstance(m, DiscriminatedMarker) for m in metadata):
@@ -292,6 +265,14 @@ class _Holding(dict):
 class RecordFormat(Enum):
     Json = auto()
     Parquet = auto()
+
+
+# The files which record the versions of a type's schema, in each format: the Arrow schema of its records in Parquet,
+# which every type stored there has, and their JSON schema in JSON, which may hold types that Arrow has not
+_SCHEMA_SUFFIXES = {
+    RecordFormat.Parquet: ".parquetschema",
+    RecordFormat.Json: ".jsonschema",
+}
 
 
 class FSStore(PersistableStoreBase):
@@ -1009,16 +990,21 @@ class FSStore(PersistableStoreBase):
         has. Else it is a new one: which must hold every field persisted, as it is checked to, and its schema recorded
         """
         directory = self._directory(typ)
-        schema = self._json_schema(typ)
-        versions = self._list(f"{directory}/*{_SCHEMA_SUFFIX}")
-        recorded = (loads(self._get(v)) for v in reversed(versions))
+        parquet = self.record_format is RecordFormat.Parquet
+        suffix = _SCHEMA_SUFFIXES[self.record_format]
+        schema = (
+            self._arrow.arrow_schema(self.record_type(typ)).serialize().to_pybytes()
+            if parquet
+            else dumps(self._json_schema(typ))
+        )
+        versions = self._list(f"{directory}/*{suffix}")
+        recorded = (self._get(v) for v in reversed(versions))
         if next(recorded, None) == schema:
             return
         if schema in recorded:
             self.__earlier.add(typ)
             return
 
-        parquet = self.record_format is RecordFormat.Parquet
         files = self._files(typ) if parquet else ()
         if problems := {
             p
@@ -1059,7 +1045,7 @@ class FSStore(PersistableStoreBase):
 
         self._fs.makedirs(directory, exist_ok=True)
         filename = _filename(dt.datetime.now(dt.UTC))
-        self._put(f"{directory / filename}{_SCHEMA_SUFFIX}", dumps(schema))
+        self._put(f"{directory / filename}{suffix}", schema)
 
     def __lost(self, result: Any, record: _DataRecord) -> list[str]:
         """The fields of a JSON result which are not of the record it was validated as"""

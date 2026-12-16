@@ -6,7 +6,7 @@ import random
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
-from typing import Any, TypedDict, assert_type, cast
+from typing import Any, Required, TypedDict, assert_type, cast
 from uuid import UUID, uuid4
 
 import duckdb
@@ -23,6 +23,7 @@ from pyrsistable import (
     FSStore,
     Identifiable,
     IdField,
+    IncompatibleSchemaError,
     PersistableId,
     PersistableStoreBase,
     Reference,
@@ -46,7 +47,9 @@ from pyrsistable.events import (
     Timelined,
     _active,
     _as_of,
+    _recorded_form,
     _state,
+    _state_schema,
 )
 from pyrsistable.explorer import StoreExplorer
 from pyrsistable.fs_store import _EVENT_SCHEMA, RecordFormat
@@ -685,12 +688,15 @@ def test_events_are_stored_as_rows(store):
             c.number, c.row, c.kind, c.action, c.path, c.parent, c.value, c.target
         ).order_by(c.number, c.row)
 
+    hashed, schema = _state_schema(EDealState)
     assert store._events(stored, "EDeal") == [
         (1, 0, "EventCreated", "event", None, None, None, None),
         (1, 1, "EventCreated", "remove", "", None, None, None),
         (1, 2, "EventCreated", "set", "terms/price/", None, "98.5", None),
         # A step of a path is followed by /, and one within it is written ~1
         (1, 3, "EventCreated", "set", "references/a~1b/", None, '"1"', None),
+        # The schema of the state, as the first event written under it records it
+        (1, 4, "EventCreated", "schema", None, None, _recorded_form(schema), None),
         (2, 0, "EventAmended", "event", None, None, None, None),
         (2, 1, "EventAmended", "set", "terms/quantity/", None, "10000000.0", None),
         (3, 0, "EventRemoved", "event", None, None, None, None),
@@ -699,6 +705,13 @@ def test_events_are_stored_as_rows(store):
         (4, 0, "EventDeleted", "withdraw", None, None, None, str(removed.object_id)),
     ]
     assert timeline.state() == created.state | {"terms": {"price": 98.5, "quantity": 10e6}}  # fmt: skip
+    # The first row of each event holds the hash of that schema
+    assert store._events(
+        lambda table: (
+            sa.select(table.c.state_schema).where(table.c.row == 0).distinct()
+        ),
+        "EDeal",
+    ) == [(hashed,)]
 
     # Each row names the class of its subject. A store of files keeps the events of each class in a folder of their
     # own, and reads only that
@@ -1035,3 +1048,53 @@ def test_rows_left_by_each_store_fold_as_all_of_them(seed):
         [fold.merged(found, ("EDeal", "EDealState", ["Random"]))], lambda *_: {}
     )
     assert merged.get("Random", {}) == folded == _state(e for *_, e in in_order)
+
+
+def calendar_state(**keys: Any) -> Any:
+    """A version of ECalendarState, as the code of a later or earlier writer might have it"""
+    return TypedDict("ECalendarState", keys, total=False)  # pyright: ignore[reportArgumentType]
+
+
+def test_a_state_may_add_keys(store):
+    XLON.timeline(store).create({"name": "XLON"})
+    keys = {**ECalendarState.__annotations__, "city": str}
+    added = StoredTimeline(XLON, calendar_state(**keys), store)
+    added.amend({"city": "London"})
+    assert added.state() == {"name": "XLON", "city": "London"}
+
+    # Its schema is recorded beside the first, and once only
+    added.amend({"city": "City of London"})
+    recorded = store._events(
+        lambda table: fold.schemas(table, "ECalendar", "ECalendarState"), "ECalendar"
+    )
+    assert len(recorded) == 2
+
+    # A writer of the earlier version may still write, and reading ignores the keys it lacks
+    XLON.timeline(store).amend({"name": "London"})
+    with pytest.warns(UserWarning, match="Ignoring city, which ECalendarState lacks"):
+        assert XLON.timeline(store).state() == {"name": "London"}
+
+
+# ECalendarState, with a key of a type which Arrow has none for
+BASE = {**ECalendarState.__annotations__, "code": int | str}
+
+
+@pytest.mark.parametrize(
+    "keys, problem",
+    [
+        ({"name": str}, "holidays has been removed"),
+        (
+            {**BASE, "holidays": dict[dt.date, int]},
+            "holidays.value is int64, but string",
+        ),
+        ({**BASE, "city": Required[str]}, "city is new, so it must be NotRequired"),
+        # Recorded by the name of its type
+        ({**BASE, "code": int | float}, r"code is .*int \| float.*, but .*int \| str"),
+    ],
+)
+def test_a_state_may_not_lose_keys_or_change_their_types(union, store, keys, problem):
+    # Against the schema recorded in any store of a union, by any timeline of the state: here of another calendar
+    StoredTimeline(XLON, calendar_state(**BASE), store).create({"name": "XLON"})
+    paris = StoredTimeline(ECalendar(name="XPAR"), calendar_state(**keys), union)
+    with pytest.raises(IncompatibleSchemaError, match=problem):
+        paris.create({"name": "XPAR"} | ({"city": "Paris"} if "city" in keys else {}))
