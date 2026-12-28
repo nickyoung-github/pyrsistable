@@ -10,7 +10,7 @@ import datetime as dt
 import json
 from collections.abc import Callable, Sequence
 from functools import reduce
-from typing import Any
+from typing import Any, NamedTuple
 
 import duckdb
 import pyarrow as pa
@@ -73,6 +73,47 @@ def _where(
         c.state_type == state_type,
         c.timeline_name.in_(names),
         *_as_of(table, *times),
+    ]
+
+
+class Withdrawn(NamedTuple):
+    """Which events a store is to leave out because they were withdrawn, i.e. deleted.
+
+    The store finds most of them itself: every event which one of its own withdrawals targets. Two exceptions are
+    worked out from the heads of every store and given here. Both are usually few, which matters, as a long list of
+    ids in a statement is slow to check every row against.
+    """
+
+    restored: Sequence[str] = ()
+    """Events which a withdrawal targets but which count after all, as that withdrawal was itself withdrawn"""
+    elsewhere: Sequence[str] = ()
+    """Events withdrawn by another store of a union"""
+
+
+def _standing(
+    table: sa.FromClause,
+    timelines: Timelines,
+    withdrawn: Withdrawn | None,
+    *times: dt.datetime,
+) -> list[ColumnElement[bool]]:
+    """The conditions that a row's event has not been withdrawn, as of the times. None: no event was"""
+    if withdrawn is None:
+        return []
+    c = table.c
+    withdrawals = table.alias("withdrawals")
+    w = withdrawals.c
+    restored, elsewhere = withdrawn
+    # Not a correlated NOT EXISTS: PostgreSQL underestimates the withdrawals once the restored are left out, and
+    # then compares every row with each of them. This it reads once and looks up by hash
+    targets = sa.select(w.target).where(
+        *_where(withdrawals, timelines, *times),
+        w.row == 0,
+        w.action == "withdraw",
+        *((w.target.not_in(restored),) if restored else ()),
+    )
+    return [
+        c.event_id.not_in(targets),
+        *((c.event_id.not_in(elsewhere),) if elsewhere else ()),
     ]
 
 
@@ -159,14 +200,14 @@ def heads(table: sa.FromClause, timelines: Timelines, *times: dt.datetime) -> sa
 def reduced(
     table: sa.FromClause,
     timelines: Timelines,
-    withdrawn: Sequence[str],
+    withdrawn: Withdrawn,
     *times: dt.datetime,
 ) -> sa.Select:
     """The rows of the timelines in one store which may still count, as of the times, whatever the events of other
     stores of a union which come between them. Each as its timeline's name, object_id, number, entry time, action,
     path, parent and value.
 
-    withdrawn: the object_ids of the events which do not count
+    withdrawn: which events do not count
 
     A row cannot count once a later event of the same store sets a value at or above its path, as that replaces
     whatever was there. Nor once a later event removes a value at or above it, unless the row sets a value beneath
@@ -179,7 +220,7 @@ def reduced(
         .where(
             *_where(table, timelines, *times),
             c.action.in_(("set", "remove")),
-            *((c.event_id.not_in(withdrawn),) if withdrawn else ()),
+            *_standing(table, timelines, withdrawn, *times),
         )
         .cte("rows")
     )
@@ -267,7 +308,7 @@ def merged(found: Sequence[Sequence[tuple]], timelines: Timelines) -> list[Step]
             for f in _MERGED
         ),
     )
-    sql, params = duckdb_sql(fold(held, timelines, ()))
+    sql, params = duckdb_sql(fold(held, timelines, None))
     with duckdb.connect() as conn:
         conn.register("merged", table)
         return [tuple(row) for row in conn.sql(sql, params=params).fetchall()]
@@ -276,12 +317,12 @@ def merged(found: Sequence[Sequence[tuple]], timelines: Timelines) -> list[Step]
 def fold(
     table: sa.FromClause,
     timelines: Timelines,
-    withdrawn: Sequence[str],
+    withdrawn: Withdrawn | None,
     *times: dt.datetime,
 ) -> sa.CompoundSelect:
     """The state of each timeline in one store, as of the times, as steps to make it by (see Step and states).
 
-    withdrawn: the object_ids of the events which do not count
+    withdrawn: which events do not count, or None if none of the rows' events were withdrawn
 
     The events of a timeline are split into runs by those which need Python (their first row's action is "replay"):
     a run is the events between one of those and the next. Each run is folded on its own. Of its rows, the last to
@@ -302,7 +343,7 @@ def fold(
         .where(
             *_where(table, timelines, *times),
             c.action.in_(("set", "remove", "replay")),
-            *((c.event_id.not_in(withdrawn),) if withdrawn else ()),
+            *_standing(table, timelines, withdrawn, *times),
         )
         .cte("standing")
     )

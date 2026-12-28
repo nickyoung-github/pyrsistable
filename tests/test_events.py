@@ -1026,7 +1026,9 @@ def test_rows_left_by_each_store_fold_as_all_of_them(seed):
         )
 
     def run(query: Any, of: list[tuple[dt.datetime, Event]]) -> list[tuple]:
-        sql, params = duckdb_sql(query(table, ("EDeal", "EDealState", ["Random"]), ()))
+        sql, params = duckdb_sql(
+            query(table, ("EDeal", "EDealState", ["Random"]), fold.Withdrawn())
+        )
         with duckdb.connect() as conn:
             conn.register("events", rows(of))
             # Through Arrow, as a store reads them: duckdb's own times need pytz

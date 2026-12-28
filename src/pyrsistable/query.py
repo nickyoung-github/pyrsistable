@@ -684,4 +684,6 @@ def duckdb_sql(query: sa.Select | sa.CompoundSelect) -> tuple[str, list[Any]]:
     compiled = query.compile(
         dialect=_DUCKDB, compile_kwargs={"render_postcompile": True}
     )
-    return str(compiled), [compiled.params[k] for k in compiled.positiontup or ()]
+    # Read once: SQLAlchemy makes the dict again each time, which for many parameters is slow
+    params = compiled.params
+    return str(compiled), [params[k] for k in compiled.positiontup or ()]
