@@ -360,23 +360,46 @@ def _folded(
             if action == "cancel" and event_id not in withdrawn
         }
         if plain := [name for name in names if name not in whole]:
-            gone = sorted(withdrawn)
             rest: fold.Timelines = (timeline_type, state_type, plain)
+            # Each store finds the events its own withdrawals target. It is told which of those count after all,
+            # and which events the other stores withdrew (see fold.Withdrawn)
+            targets: set[str] = {
+                target for *_, action, target in heads if action == "withdraw"
+            }
+            restored = sorted(targets - withdrawn)
+            gone = [
+                fold.Withdrawn(
+                    restored,
+                    sorted(
+                        {
+                            target
+                            for of, *_, action, target in heads
+                            if action == "withdraw" and of != at
+                        }
+                        & withdrawn
+                    ),
+                )
+                for at in range(len(layers))
+            ]
 
             def run(
                 query: Callable[..., Any],
-                layer: PersistableStoreBase,
+                at: int,
                 rest: fold.Timelines = rest,
-                gone: list[str] = gone,
+                gone: list[fold.Withdrawn] = gone,
             ) -> list:
-                return layer._events(
-                    lambda table: query(table, rest, gone, *times), rest[0]
+                return layers[at]._events(
+                    lambda table: query(table, rest, gone[at], *times), rest[0]
                 )
 
             steps = (
-                [run(fold.fold, layers[0])]
+                [run(fold.fold, 0)]
                 if len(layers) == 1
-                else [fold.merged([run(fold.reduced, layer) for layer in layers], rest)]
+                else [
+                    fold.merged(
+                        [run(fold.reduced, at) for at in range(len(layers))], rest
+                    )
+                ]
             )
             states = fold.states(steps, replay)
             for name in plain:
