@@ -45,10 +45,17 @@ from .event import (
     _holds,
     applied,
 )
-from .persistable import Referent
+from .persistable import Persistable, Referent
 from .persistable_id import PersistableId
 from .persistable_store import IncompatibleSchemaError, PersistableStore
 from .persistable_store_base import PersistableStoreBase, _lost
+from .reference import (
+    COLLECTOR,
+    RESOLVER,
+    ReferenceCollector,
+    ReferenceResolver,
+    reference_arrow_type,
+)
 from .type_registry import TypeRegistry
 from .typed_cache import type_adapter
 from .union_store import UnionStore
@@ -88,6 +95,37 @@ def _checked(of: Any) -> Any:
         frozen=True,
         namespace={"__pydantic_config__": ConfigDict(extra="forbid")},
     )
+
+
+class _Wanted(ReferenceResolver):
+    """Resolves no reference, but notes the ids of the objects referenced, so that they can be read"""
+
+    def __init__(self):
+        super().__init__(resolve=False)
+        self.ids: set[PersistableId] = set()
+
+    def get(self, object_id: PersistableId) -> PersistableId:
+        if issubclass(object_id.typ, Persistable):
+            self.ids.add(object_id)
+        return object_id
+
+
+def _resolved(
+    store: PersistableStore,
+    of: Any,
+    state: Json,
+    effective_time: dt.datetime,
+    entry_time: dt.datetime,
+) -> Any:
+    """A state as its TypedDict, of. Its References are held as ids, so the objects they reference are read, as of
+    the same times as the state. A deleted object is still found, as when any object referencing it is read"""
+    adapter = type_adapter(of)
+    wanted = _Wanted()
+    adapter.validate_python(state, context={RESOLVER: wanted})
+    resolver = ReferenceResolver()
+    records = store.read_records(wanted.ids, effective_time, entry_time)
+    resolver.resolved.update((i, record._data) for i, record in records.items())
+    return adapter.validate_python(state, context={RESOLVER: resolver})
 
 
 def _id(event: Event) -> str:
@@ -181,6 +219,7 @@ def _layers(store: PersistableStore) -> Iterator[PersistableStoreBase]:
 
 # Arrow types for the schemas of states. One for every store, so the schemas of the stores of a union compare
 _STATE_TYPES = ArrowConverter()
+_STATE_TYPES.add_handler(reference_arrow_type)
 
 
 @cache
@@ -477,11 +516,14 @@ class StoredTimeline[T: Mapping[str, Any]]:
         timeline = self.timeline
         return _read(self.store, [timeline])[timeline]
 
-    def _json(self, state: T) -> Json:
-        # Checks a state, or part of one, and turns it into JSON form, in which events hold it
+    def _json(self, state: T, collector: ReferenceCollector) -> Json:
+        # Checks a state, or part of one, and turns it into JSON form, in which events hold it. A Reference is held as
+        # the id of the object, which is added to collector, to be written with the event
         adapter = type_adapter(_checked(self.of))
         checked = adapter.validate_python({"value": state})
-        return adapter.dump_python(checked, mode="json")["value"]
+        return adapter.dump_python(
+            checked, mode="json", context={COLLECTOR: collector}
+        )["value"]
 
     def events(
         self,
@@ -517,12 +559,12 @@ class StoredTimeline[T: Mapping[str, Any]]:
         """
         timeline = self.timeline
         found = _folded(self.store, [timeline], effective_time, entry_time)[timeline][0]
-        adapter = type_adapter(self.of)
-        state = adapter.validate_python(found)
-        # E.g. as written by a later version of the TypedDict
-        if lost := list(
-            dict.fromkeys(_lost(found, adapter.dump_python(state, mode="json")))
-        ):
+        state = _resolved(self.store, self.of, found, effective_time, entry_time)
+        # E.g. as written by a later version of the TypedDict. Dumped with its References as ids, as found holds them
+        dumped = type_adapter(self.of).dump_python(
+            state, mode="json", context={COLLECTOR: ReferenceCollector()}
+        )
+        if lost := list(dict.fromkeys(_lost(found, dumped))):
             warnings.warn(
                 f"Ignoring {', '.join(lost)}, which {self.of.__qualname__} lacks",
                 stacklevel=2,
@@ -645,16 +687,18 @@ class StoredTimeline[T: Mapping[str, Any]]:
             "timeline": self.timeline,
             "number": max((e.number for e in layers[-1]), default=0) + 1,
         }
+        collector = ReferenceCollector()
         if (state := getattr(event, "state", None)) is not None:
             # Checked, and put in JSON form, in which events hold it
-            state = self._json(state)
+            state = self._json(state, collector)
             if isinstance(event, Amended) and event.overlay:
                 state = _without_empty_dicts(state)
             placed["state"] = state
         event = replace(event, **placed)
         # Check that the state is still valid with this event added, e.g. it has not lost a required key
         type_adapter(self.of).validate_python(
-            _state(_active([*layers[:-1], [*layers[-1], event]]))
+            _state(_active([*layers[:-1], [*layers[-1], event]])),
+            context={RESOLVER: ReferenceResolver(resolve=False)},
         )
 
         # Applied after every event read, as its entry time is to be later than theirs
@@ -667,8 +711,10 @@ class StoredTimeline[T: Mapping[str, Any]]:
         object.__setattr__(event, "_state_schema", state_schema)
         object.__setattr__(event, "_schema", schema)
         # A store refuses a second event of a number in a timeline, which is what stops two writers adding events
-        # to it at the same time: the second raises a WriteConflictError
-        self.store.write([event], effective_time)
+        # to it at the same time: the second raises a WriteConflictError. What the state references is written with
+        # it, as any object's references are
+        referenced = [objs[0] for objs in collector.instances.values()]
+        self.store.write([event, *referenced], effective_time)
         _known_schemas.setdefault(next(_layers(self.store)), set()).add(
             (self.timeline.type, self.timeline.state, state_schema)
         )

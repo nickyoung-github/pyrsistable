@@ -47,7 +47,7 @@ from .reference import (
     RESOLVER,
     ReferenceCollector,
     ReferenceResolver,
-    _Reference,
+    reference_arrow_type,
 )
 from .type_registry import TypeRegistry
 from .typed_cache import type_adapter
@@ -75,12 +75,6 @@ def persistable_arrow_converter() -> ArrowConverter:
                 f"Use {'Reference[...] or ' if persistable else ''}DiscriminatedUnion[...] instead"
             )
 
-    def reference(
-        _: ArrowConverter, __: Any, metadata: tuple[Any, ...]
-    ) -> pa.DataType | None:
-        # Persisted as its object id
-        return pa.string() if any(isinstance(m, _Reference) for m in metadata) else None
-
     def discriminated_union(
         converter: ArrowConverter, hint: Any, metadata: tuple[Any, ...]
     ) -> pa.DataType | None:
@@ -91,7 +85,7 @@ def persistable_arrow_converter() -> ArrowConverter:
 
     converter = ArrowConverter()
     converter.add_handler(union)  # Added first, so checked after the others
-    converter.add_handler(reference)
+    converter.add_handler(reference_arrow_type)
     converter.add_handler(discriminated_union)
     return converter
 

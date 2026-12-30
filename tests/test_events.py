@@ -2,6 +2,7 @@
 queries."""
 
 import datetime as dt
+import json
 import random
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -157,6 +158,32 @@ class EHolder(Identifiable):
 
 registry.register("EById", EById)
 registry.register("EHolder", EHolder)
+
+
+@dataclass(frozen=True, kw_only=True)
+class EBook(Identifiable):
+    name: IdField[str]
+    desk: str = ""
+
+
+@dataclass(frozen=True, kw_only=True)
+class EFund(Identifiable):
+    name: IdField[str]
+
+
+class EBookingState(TypedDict, total=False):
+    """A state holding references: to objects which are stored, and to one which is only a name"""
+
+    book: Reference[EBook | EFund]
+    others: dict[str, Reference[EBook]]
+    calendar: Reference[ECalendar]
+
+
+class EBooking(Timelined[EBookingState]): ...
+
+
+for _typ in (EBook, EFund, EBooking):
+    registry.register(_typ.__name__, _typ)
 
 
 registry.register("E oddly=named 100%", EOddlyNamed)
@@ -322,6 +349,59 @@ def test_a_reference_to_an_object_is_its_id(store):
         "ECalendar/XLON",
         [f"EById/{UUID(int=7)}"],
     )
+
+
+def test_a_reference_in_a_state_is_held_as_its_id(store):
+    book, fund = EBook(name="B1", desk="Rates"), EFund(name="F1")
+    timeline = EBooking("T1").timeline(store)
+    timeline.create(
+        EBookingState(book=book, others={"hedge": EBook(name="B2")}, calendar=XLON)
+    )
+    timeline.amend(EBookingState(book=fund))
+
+    # The rows hold the ids, and the objects are written with the event. One which is only a name is not written
+    rows = [r for e in timeline.events() for r in e._rows() if r["action"] == "set"]
+    assert [(r["path"], json.loads(r["value"])) for r in rows] == [
+        ("book/", str(book.object_id)),
+        ("others/hedge/", str(EBook(name="B2").object_id)),
+        ("calendar/", "ECalendar/XLON"),
+        ("book/", str(fund.object_id)),
+    ]
+    assert store.read([book.object_id, fund.object_id]) == {
+        book.object_id: book,
+        fund.object_id: fund,
+    }
+    assert timeline.state() == EBookingState(
+        book=fund, others={"hedge": EBook(name="B2")}, calendar=XLON
+    )
+    # Recorded as the ids they are held as, whatever they reference
+    schema = _state_schema(EBookingState)[1]
+    assert {f.name: f.type for f in schema} == {
+        "book": pa.string(),
+        "others": pa.map_(pa.string(), pa.string(), keys_sorted=True),
+        "calendar": pa.string(),
+    }
+
+
+def test_a_state_reads_what_it_references_as_of_its_times(union):
+    book = EBook(name="B1", desk="Rates")
+    timeline = EBooking("T1").timeline(union)
+    timeline.create(EBookingState(book=book))
+    before = dt.datetime.now(UTC)
+
+    # A change to the book is a change to the state, but not to the state as we knew it before
+    moved = replace(EBook.read(union, name="B1"), desk="Credit")
+    union.write([moved])
+    assert timeline.state().get("book") == moved
+    assert timeline.state(entry_time=before).get("book") == book
+
+    # A copy which differs from the book is written over it, as when writing it
+    timeline.amend(EBookingState(book=EBook(name="B1", desk="FX")))
+    assert EBook.read(union, name="B1").desk == "FX"
+
+    # A deleted book is still found, as when reading any object which references it
+    union.delete([EBook.read(union, name="B1")])
+    assert timeline.state().get("book") == EBook(name="B1", desk="FX")
 
 
 def test_created_amended_and_removed(store):
