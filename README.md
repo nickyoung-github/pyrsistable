@@ -707,6 +707,11 @@ Another object may hold a `Reference` to a `Timelined` object, as to anything wh
 and the object is made again from that when read. A query may compare such a reference with an object, but cannot
 ask for the object's fields, as none are stored.
 
+A state may hold a `Reference` too, e.g. `book: Reference[Book]`. An event then stores the object's id, as any
+object does, and the object itself is written with the event. A new version of it is written only if it has changed.
+`state()` reads the objects the state references as of the same times as the state. So a change to a book shows in
+the state of every deal that references it, but not in a state read as of before the change.
+
 [examples/example-calendar-events.py](examples/example-calendar-events.py) shows a calendar with local overrides,
 and [examples/example-deal-events.py](examples/example-deal-events.py) a deal with terms, positions and feeds.
 

@@ -1,5 +1,6 @@
 from typing import Annotated, Any, TypeVar, get_args, get_origin
 
+import pyarrow as pa
 from pydantic import GetCoreSchemaHandler
 from pydantic_addons import SHARED
 from pydantic_core import CoreSchema
@@ -148,6 +149,13 @@ class _Reference:
                 serialise, schema=schema, info_arg=True
             ),
         )
+
+
+def reference_arrow_type(
+    _: Any, __: Any, metadata: tuple[Any, ...]
+) -> pa.DataType | None:
+    """For an ArrowConverter: a Reference is persisted as its object id"""
+    return pa.string() if any(isinstance(m, _Reference) for m in metadata) else None
 
 
 def shared(hint: Any, within: frozenset[type] = frozenset()) -> str | None:
