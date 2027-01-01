@@ -171,6 +171,10 @@ class _Fields:
             )
         return FieldColumn(self.__roots, self.__path)
 
+    def _column(self) -> FieldColumn:
+        # Within the package: the query column of a field which references objects (see view)
+        return self.__column()
+
     def __eq__(self, other: object) -> Any:
         return self.__column() == other
 

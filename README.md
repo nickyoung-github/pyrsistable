@@ -555,16 +555,16 @@ xlon, funeral, boxing = (
     dt.date(2022, 12, 26),
 )
 theirs = xlon.timeline(central)
-theirs.create({"holidays": {boxing: "Boxing Day"}})
+theirs.create(CalendarState(holidays={boxing: "Boxing Day"}))
 
 # We expect a holiday that the central store does not have yet, so we add it to our own store
 ours = xlon.timeline(UnionStore(local, central))
-ours.amend({"holidays": {funeral: "State funeral"}})
+ours.amend(CalendarState(holidays={funeral: "State funeral"}))
 ours.state()  # {"holidays": {boxing: "Boxing Day", funeral: "State funeral"}}
 theirs.state()  # {"holidays": {boxing: "Boxing Day"}}: the central store knows nothing of ours
 
 # The central store then adds the holiday itself. Theirs is the later event, so it wins
-theirs.amend({"holidays": {funeral: "Bank Holiday for the State Funeral"}})
+theirs.amend(CalendarState(holidays={funeral: "Bank Holiday for the State Funeral"}))
 ours.state()["holidays"][funeral]  # "Bank Holiday for the State Funeral"
 ```
 
@@ -664,6 +664,42 @@ Make the event with its own fields alone. `add` returns it as it was written, wi
 
 Wherever what an event does can be said as values set and removed, say it with the library's events or with
 `effects()`, so that the store does the work.
+
+#### Views
+A view sums one field of the records which a state holds in a dict, grouped by others of their fields. The store
+works it out from the rows of the events, so neither the events nor the states are read. Declare it on the class,
+with the query columns of the records' class (see [Querying](#querying)):
+
+```python
+from pyrsistable.view import View
+
+
+class DealState(TypedDict, total=False):
+    legs: dict[
+        str, Leg
+    ]  # Leg has book_to: Reference[Book], instrument: Reference[Instrument] and quantity: float
+
+
+class Deal(Timelined[DealState]):
+    positions = View(Leg.c.quantity, by=(Leg.c.instrument,))
+    positions_by_book = View(Leg.c.quantity, by=(Leg.c.book_to, Leg.c.instrument))
+
+
+deal.positions(store)  # {instrument: quantity}, of the one deal
+Deal.positions_by_book(store)  # {book: {instrument: quantity}}, of every deal
+Deal.positions(store, where=Leg.c.book_to == book)  # of the legs to one book
+Deal.positions(store, effective_time=then)  # as of the past, as state() is
+```
+
+- Each field grouped by, and the field compared in `where`, must be one of the record's own and hold one value. A
+  `Reference` groups by the object it references, read as of the same times
+- A cancelled timeline counts for nothing. A timeline with an event that has an `apply` of its own is worked out in
+  Python, then summed
+- If more than one of the class's states holds a dict of the records, say which with `state=`
+- In a `UnionStore`, each store leaves out the rows that cannot count, and the view is worked out over the rest by
+  `duckdb`, in memory, as a state is
+
+[examples/example-deal-events.py](examples/example-deal-events.py) shows a deal's positions, and those of every deal.
 
 #### Changing a state
 A state's `TypedDict` may change as a type may (see [Schema evolution](#schema-evolution)): keys may be added if they

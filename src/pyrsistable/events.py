@@ -16,6 +16,7 @@ from types import get_original_bases
 from typing import (
     Annotated,
     Any,
+    NamedTuple,
     Self,
     cast,
     get_args,
@@ -113,11 +114,11 @@ class _Wanted(ReferenceResolver):
 def _resolved(
     store: PersistableStore,
     of: Any,
-    state: Json,
+    state: Any,
     effective_time: dt.datetime,
     entry_time: dt.datetime,
 ) -> Any:
-    """A state as its TypedDict, of. Its References are held as ids, so the objects they reference are read, as of
+    """A state as its TypedDict, of, or anything else in JSON form as its type. Its References are held as ids, so the objects they reference are read, as of
     the same times as the state. A deleted object is still found, as when any object referencing it is read"""
     adapter = type_adapter(of)
     wanted = _Wanted()
@@ -326,6 +327,68 @@ def _read(
     return events
 
 
+class _Heads(NamedTuple):
+    """What the heads of some timelines say, in every store of a union (see fold.heads)"""
+
+    cancelled: set[str]
+    """The names of the timelines cancelled"""
+    replayed: set[str]
+    """The names of the timelines with an event which has a step of its own (see Event.apply)"""
+    gone: list[fold.Withdrawn]
+    """For each store, the store furthest back first, which events it is to leave out (see fold.Withdrawn)"""
+
+
+def _heads(
+    layers: Sequence[PersistableStoreBase],
+    timelines: fold.Timelines,
+    times: tuple[dt.datetime, dt.datetime],
+) -> _Heads:
+    timeline_type = timelines[0]
+    # Each as its store's place in the union, then as fold.heads has it
+    heads = sorted(
+        (
+            (at, *head)
+            for at, layer in enumerate(layers)
+            for head in layer._events(
+                lambda table: fold.heads(table, timelines, *times), timeline_type
+            )
+        ),
+        # In the order applied, as _in_order has it
+        key=lambda head: (head[4], head[0], head[3]),
+    )
+    # As _deleted has it, of the events which delete another alone
+    withdrawn: set[str] = set()
+    for _, _, event_id, _, _, action, target in reversed(heads):
+        if action == "withdraw" and event_id not in withdrawn:
+            withdrawn.add(target)
+    # Each store finds the events its own withdrawals target. It is told which of those count after all, and which
+    # events the other stores withdrew
+    targets = {target for *_, action, target in heads if action == "withdraw"}
+    restored = sorted(targets - withdrawn)
+    return _Heads(
+        cancelled={
+            name
+            for _, name, event_id, _, _, action, _ in heads
+            if action == "cancel" and event_id not in withdrawn
+        },
+        replayed={name for _, name, *_, action, _ in heads if action == "replay"},
+        gone=[
+            fold.Withdrawn(
+                restored,
+                sorted(
+                    {
+                        target
+                        for of, *_, action, target in heads
+                        if action == "withdraw" and of != at
+                    }
+                    & withdrawn
+                ),
+            )
+            for at in range(len(layers))
+        ],
+    )
+
+
 def _folded(
     store: PersistableStore,
     timelines: Iterable[Timeline],
@@ -362,24 +425,8 @@ def _folded(
                 replayed[timeline] = {_id(e): e for e in chain.from_iterable(read)}
             return replayed[timeline][event_id].apply(state)
 
-        # Each as its store's place in the union, then as fold.heads has it
-        heads = sorted(
-            (
-                (at, *head)
-                for at, layer in enumerate(layers)
-                for head in layer._events(
-                    lambda table, some=some: fold.heads(table, some, *times),
-                    timeline_type,
-                )
-            ),
-            # In the order applied, as _in_order has it
-            key=lambda head: (head[4], head[0], head[3]),
-        )
-        whole = (
-            {name for _, name, *_, action, _ in heads if action == "replay"}
-            if len(layers) > 1
-            else set()
-        )
+        heads = _heads(layers, some, times)
+        whole = heads.replayed if len(layers) > 1 else set()
         if whole:
             for timeline, known in _read(
                 store, [Timeline(timeline_type, name, state_type) for name in whole]
@@ -388,38 +435,9 @@ def _folded(
                 cancelled = any(isinstance(e, Cancelled) for e in active)
                 found[timeline] = _state(active), cancelled
 
-        # As _deleted has it, of the events which delete another alone
-        withdrawn: set[str] = set()
-        for _, _, event_id, _, _, action, target in reversed(heads):
-            if action == "withdraw" and event_id not in withdrawn:
-                withdrawn.add(target)
-        cancelled_ = {
-            name
-            for _, name, event_id, _, _, action, _ in heads
-            if action == "cancel" and event_id not in withdrawn
-        }
-        if plain := [name for name in names if name not in whole]:
+        if plain := [name for name in names or () if name not in whole]:
             rest: fold.Timelines = (timeline_type, state_type, plain)
-            # Each store finds the events its own withdrawals target. It is told which of those count after all,
-            # and which events the other stores withdrew (see fold.Withdrawn)
-            targets: set[str] = {
-                target for *_, action, target in heads if action == "withdraw"
-            }
-            restored = sorted(targets - withdrawn)
-            gone = [
-                fold.Withdrawn(
-                    restored,
-                    sorted(
-                        {
-                            target
-                            for of, *_, action, target in heads
-                            if action == "withdraw" and of != at
-                        }
-                        & withdrawn
-                    ),
-                )
-                for at in range(len(layers))
-            ]
+            gone = heads.gone
 
             def run(
                 query: Callable[..., Any],
@@ -444,7 +462,7 @@ def _folded(
             for name in plain:
                 found[Timeline(timeline_type, name, state_type)] = (
                     states.get(name, {}),
-                    name in cancelled_,
+                    name in heads.cancelled,
                 )
     return found
 
