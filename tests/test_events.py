@@ -17,6 +17,7 @@ import sqlalchemy as sa
 from conftest import POSTGRES_URL
 from models import registry
 from pydantic import ValidationError
+from pydantic_addons import DiscriminatedUnion
 from sqlalchemy import create_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 
@@ -30,12 +31,13 @@ from pyrsistable import (
     Reference,
     Referent,
     UnionStore,
+    Unique,
     WriteConflictError,
     fold,
     persistable_store_base,
 )
 from pyrsistable.delta_store import DeltaStore
-from pyrsistable.event import COLUMNS
+from pyrsistable.event import COLUMNS, Json
 from pyrsistable.events import (
     Amended,
     Cancelled,
@@ -57,6 +59,7 @@ from pyrsistable.fs_store import _EVENT_SCHEMA, RecordFormat
 from pyrsistable.persistable import Persistable
 from pyrsistable.query import duckdb_sql, select
 from pyrsistable.sql_store import SQLStore
+from pyrsistable.view import View
 
 UTC = dt.UTC
 
@@ -1180,3 +1183,161 @@ def test_a_state_may_not_lose_keys_or_change_their_types(union, store, keys, pro
     paris = StoredTimeline(ECalendar(name="XPAR"), calendar_state(**keys), union)
     with pytest.raises(IncompatibleSchemaError, match=problem):
         paris.create({"name": "XPAR"} | ({"city": "Paris"} if "city" in keys else {}))
+
+
+# --- Views
+
+
+@dataclass(frozen=True, kw_only=True)
+class VBook(Identifiable):
+    name: IdField[str]
+
+
+@dataclass(frozen=True, kw_only=True)
+class VSwap(Unique):
+    rate: float
+
+
+@dataclass(frozen=True, kw_only=True)
+class VOption(Unique):
+    strike: float
+
+
+@dataclass(frozen=True, kw_only=True)
+class VLeg(Unique):
+    book_to: Reference[VBook]
+    instrument: Reference[DiscriminatedUnion[VSwap, VOption]]
+    quantity: float = 1.0
+
+
+class VDealState(TypedDict, total=False):
+    legs: dict[str, VLeg]
+    note: str
+
+
+class VDeal(Timelined[VDealState, ECalendarState]):
+    positions = View(VLeg.c.quantity, by=(VLeg.c.instrument,))
+    positions_by_book = View(VLeg.c.quantity, by=(VLeg.c.book_to, VLeg.c.instrument))
+
+
+@dataclass(frozen=True, kw_only=True)
+class VDoubled(Event):
+    """Doubles every leg: a step of its own, so worked out in Python"""
+
+    def apply(self, state: Json) -> Json:
+        legs = state.get("legs", {})
+        return {
+            **state,
+            "legs": {k: {**v, "quantity": v["quantity"] * 2} for k, v in legs.items()},
+        }
+
+
+for _typ in (VBook, VSwap, VOption, VLeg, VDeal, VDoubled):
+    registry.register(_typ.__name__, _typ)
+
+BOOKS = VBook(name="B1"), VBook(name="B2")
+INSTRUMENTS = VSwap(rate=0.04), VOption(strike=100.0)
+
+
+def _positions(
+    deals: list[VDeal], store: PersistableStoreBase | UnionStore, time: dt.datetime
+) -> dict:
+    """positions_by_book, from the state of each deal"""
+    sums: dict = {}
+    for deal in deals:
+        timeline = deal.timeline(store)
+        if timeline.cancelled(effective_time=time):
+            continue
+        for leg in timeline.state(effective_time=time).get("legs", {}).values():
+            held = sums.setdefault(leg.book_to, {})
+            held[leg.instrument] = held.get(leg.instrument, 0) + leg.quantity
+    return sums
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_a_view_sums_as_the_states_do(union, store, seed):
+    rng = random.Random(seed)
+    deals = [VDeal(f"D{i}") for i in range(3)]
+
+    def leg() -> VLeg:
+        return VLeg(
+            book_to=rng.choice(BOOKS),
+            instrument=rng.choice(INSTRUMENTS),
+            quantity=rng.randrange(1, 10),
+        )
+
+    for step in range(30):
+        timeline = rng.choice(deals).timeline(rng.choice([union, store]))
+        effective_time = on(1) + dt.timedelta(hours=step)
+        legs = timeline.state().get("legs", {})
+        choice = rng.random()
+        try:
+            if choice < 0.15 or not timeline.events():
+                timeline.create(
+                    VDealState(legs={str(k): leg() for k in range(rng.randrange(3))}),
+                    restate=True,
+                    effective_time=effective_time,
+                )
+            elif choice < 0.5:
+                timeline.amend(
+                    VDealState(legs={str(rng.randrange(4)): leg()}),
+                    effective_time=effective_time,
+                )
+            elif choice < 0.6 and legs:
+                timeline.remove(
+                    ("legs", rng.choice(list(legs))), effective_time=effective_time
+                )
+            elif choice < 0.7:
+                timeline.add(VDoubled(), effective_time=effective_time)
+            elif choice < 0.8:
+                timeline.cancel(effective_time=effective_time)
+            else:
+                timeline.delete(
+                    rng.choice(timeline.events()), effective_time=effective_time
+                )
+        except ValueError:
+            pass  # e.g. cancelled, or deleting what has been deleted
+
+    for read in (union, store):
+        for time in (on(1, 10), on(2), dt.datetime.max):
+            expected = _positions(deals, read, time)
+            assert VDeal.positions_by_book(read, effective_time=time) == expected
+            for book in BOOKS:
+                assert VDeal.positions(
+                    read, where=VLeg.c.book_to == book, effective_time=time
+                ) == expected.get(book, {})
+        # Of one deal, by instrument
+        for deal in deals:
+            by_instrument: dict = {}
+            for held in _positions([deal], read, dt.datetime.max).values():
+                for instrument, quantity in held.items():
+                    by_instrument[instrument] = (
+                        by_instrument.get(instrument, 0) + quantity
+                    )
+            assert deal.positions(read) == by_instrument
+
+
+def test_a_view_is_of_one_value_of_a_record():
+    with pytest.raises(TypeError, match="fields of one class"):
+        View(VLeg.c.quantity, by=(EHolder.c.key,))
+    with pytest.raises(TypeError, match="is not a field of a class"):
+        View("quantity", by=())
+    # Not a field of a referenced object, which a state holds as its id
+    with pytest.raises(TypeError, match="book_to.name cannot be grouped by"):
+        View(VLeg.c.quantity, by=(VLeg.c.book_to.name,))
+    with pytest.raises(TypeError, match="book_to cannot be summed: it is not a number"):
+        View(VLeg.c.book_to, by=(VLeg.c.instrument,))
+    with pytest.raises(TypeError, match="have 0 dicts of VLeg"):
+
+        class _NoLegs(Timelined[ECalendarState]):
+            positions = View(VLeg.c.quantity, by=(VLeg.c.instrument,))
+
+    with pytest.raises(TypeError, match="it have 0 dicts of VLeg"):
+
+        class _OtherState(Timelined[VDealState, ECalendarState]):
+            positions = View(
+                VLeg.c.quantity, by=(VLeg.c.instrument,), state=ECalendarState
+            )
+
+    with pytest.raises(TypeError, match="compares a field of VLeg with a value"):
+        VDeal.positions(FSStore("memory://views"), where=VLeg.c.quantity > 1)

@@ -22,8 +22,8 @@ from .event import Json, _with, _without, key_path
 from .query import duckdb_sql
 
 # The timelines a statement reads: those of one class of object and one state, by the names of their objects. They
-# are given as their timeline_type, their state_type and the names
-type Timelines = tuple[str, str, Sequence[str]]
+# are given as their timeline_type, their state_type and the names: None for every object of the class
+type Timelines = tuple[str, str, Sequence[str] | None]
 
 # One row of what fold finds: the timeline's name, the run, what to do ("remove", "dict", "set" or "replay"), the path to do
 # it at (for "replay", the object_id of the event to run), and the value to set, as JSON
@@ -71,7 +71,7 @@ def _where(
     return [
         c.timeline_type == timeline_type,
         c.state_type == state_type,
-        c.timeline_name.in_(names),
+        *((c.timeline_name.in_(names),) if names is not None else ()),
         *_as_of(table, *times),
     ]
 
@@ -265,13 +265,21 @@ _MERGED = pa.schema(
 )
 
 
-def merged(found: Sequence[Sequence[tuple]], timelines: Timelines) -> list[Step]:
+def merged(
+    found: Sequence[Sequence[tuple]],
+    timelines: Timelines,
+    statement: Callable[
+        [sa.CompoundSelect], sa.Select | sa.CompoundSelect
+    ] = lambda steps: steps,
+) -> list[tuple]:
     """The state of each timeline in a union, as steps to make it by (see Step and states), from the rows which
     reduced found in each store of it, the store furthest back first.
 
     The events of every store are put in one order: that of their entry times, then of their stores, the store
     furthest back first, then of their numbers. Each row is then numbered by its event's place in that order, and
     the rows of every store are folded together as one store's would be.
+
+    statement: what to find from fold's steps, if not the steps themselves (see view)
     """
     timeline_type, state_type, _ = timelines
     rows = [(at, *row) for at, of_store in enumerate(found) for row in of_store]
@@ -308,7 +316,7 @@ def merged(found: Sequence[Sequence[tuple]], timelines: Timelines) -> list[Step]
             for f in _MERGED
         ),
     )
-    sql, params = duckdb_sql(fold(held, timelines, None))
+    sql, params = duckdb_sql(statement(fold(held, timelines, None)))
     with duckdb.connect() as conn:
         conn.register("merged", table)
         return [tuple(row) for row in conn.sql(sql, params=params).fetchall()]
@@ -466,8 +474,13 @@ def fold(
         numbered.c.event_id,
         _NO_VALUE,
     ).where(numbered.c.action == "replay")
+    # The first of the union, which names its columns
     set_ = sa.select(
-        stands.c.timeline, stands.c.run, _text("set"), stands.c.path, stands.c.value
+        stands.c.timeline,
+        stands.c.run,
+        _text("set").label("action"),
+        stands.c.path,
+        stands.c.value,
     )
     return sa.union_all(set_, kept, removed, replayed)
 
